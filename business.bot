@@ -1,0 +1,3947 @@
+import logging
+import sqlite3
+from datetime import datetime, timedelta
+from enum import Enum
+import asyncio
+import nest_asyncio
+from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove, KeyboardButton
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+import re
+import os
+from dotenv import load_dotenv
+load_dotenv()
+import aiosqlite as _aiosqlite
+from collections import Counter as _Counter
+from datetime import time as dtime
+
+nest_asyncio.apply()
+
+TOKEN_BUSINESS = os.getenv("BUSINESS_TOKEN")
+OWNER_ID = [...]
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
+
+ZALDENA_DB_PATH = "/root/bots/visits.db"
+
+HALL_PRICES = {
+    "morning_weekday":  {"label": "Утро (10-14, будни)",   "price": 2000},
+    "day_weekday":      {"label": "День (14-18, будни)",    "price": 2500},
+    "evening_weekday":  {"label": "Вечер (18-23, будни)",  "price": 3200},
+    "weekend":          {"label": "Выходные (10-23)",       "price": 3000},
+    "practice":         {"label": "Свободная практика",    "price": 300},
+}
+
+def get_slot_price(date_str: str, time_str: str) -> tuple:
+    try:
+        dt = datetime.strptime(f"{date_str} {time_str}", "%d.%m.%Y %H:%M")
+    except Exception:
+        return 0, "неизвестно"
+    hour = dt.hour
+    is_weekend = dt.weekday() >= 5
+    if is_weekend:
+        return HALL_PRICES["weekend"]["price"], HALL_PRICES["weekend"]["label"]
+    if 10 <= hour < 14:
+        return HALL_PRICES["morning_weekday"]["price"], HALL_PRICES["morning_weekday"]["label"]
+    if 14 <= hour < 18:
+        return HALL_PRICES["day_weekday"]["price"], HALL_PRICES["day_weekday"]["label"]
+    if 18 <= hour < 23:
+        return HALL_PRICES["evening_weekday"]["price"], HALL_PRICES["evening_weekday"]["label"]
+    return 0, "нерабочее время"
+
+
+class ZalDenaAnalytics:
+
+    @staticmethod
+    async def _q(sql: str, params: tuple = ()):
+        async with _aiosqlite.connect(ZALDENA_DB_PATH) as conn:
+            conn.row_factory = _aiosqlite.Row
+            async with conn.execute(sql, params) as cur:
+                return await cur.fetchall()
+
+    async def top_buttons(self, days: int = 30) -> str:
+        rows = await self._q("""
+            SELECT button, COUNT(*) as cnt
+            FROM button_clicks
+            WHERE clicked_at >= datetime('now', ?)
+            GROUP BY button ORDER BY cnt DESC
+        """, (f"-{days} days",))
+        if not rows:
+            return "Нет данных о нажатиях кнопок."
+        msg = f"<b>Топ кнопок за {days} дней:</b>\n\n"
+        for i, r in enumerate(rows, 1):
+            msg += f"{i}. {r['button']} — {r['cnt']} раз\n"
+        return msg
+
+    async def buttons_by_day(self, days: int = 14) -> str:
+        rows = await self._q("""
+            SELECT DATE(clicked_at) as day, COUNT(*) as cnt
+            FROM button_clicks
+            WHERE clicked_at >= datetime('now', ?)
+            GROUP BY day ORDER BY day
+        """, (f"-{days} days",))
+        if not rows:
+            return "Нет данных."
+        msg = f"<b>Активность по дням (последние {days} дней):</b>\n\n"
+        max_cnt = max(r['cnt'] for r in rows)
+        for r in rows:
+            bar_len = int(r['cnt'] / max_cnt * 10)
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+            msg += f"{r['day']}  {bar}  {r['cnt']}\n"
+        return msg
+
+    async def total_users(self) -> str:
+        rows = await self._q("SELECT COUNT(*) as cnt FROM users")
+        total = rows[0]['cnt'] if rows else 0
+        rows7 = await self._q("""
+            SELECT COUNT(DISTINCT user_id) as cnt FROM button_clicks
+            WHERE clicked_at >= datetime('now', '-7 days')
+        """)
+        active7 = rows7[0]['cnt'] if rows7 else 0
+        rows30 = await self._q("""
+            SELECT COUNT(DISTINCT user_id) as cnt FROM button_clicks
+            WHERE clicked_at >= datetime('now', '-30 days')
+        """)
+        active30 = rows30[0]['cnt'] if rows30 else 0
+        return (
+            f"<b>Пользователи:</b>\n\n"
+            f"Всего зарегистрировано: {total}\n"
+            f"Активны за 7 дней: {active7}\n"
+            f"Активны за 30 дней: {active30}"
+        )
+
+    async def top_users(self, days: int = 30) -> str:
+        rows = await self._q("""
+            SELECT u.fio, u.username, COUNT(b.id) as cnt
+            FROM button_clicks b
+            JOIN users u ON b.user_id = u.user_id
+            WHERE b.clicked_at >= datetime('now', ?)
+            GROUP BY b.user_id ORDER BY cnt DESC LIMIT 15
+        """, (f"-{days} days",))
+        if not rows:
+            return "Нет данных."
+        msg = f"<b>Самые активные пользователи (за {days} дней):</b>\n\n"
+        for i, r in enumerate(rows, 1):
+            nick = f"@{r['username']}" if r['username'] else ""
+            msg += f"{i}. {r['fio']} {nick} — {r['cnt']} действий\n"
+        return msg
+
+    async def returning_users(self) -> str:
+        rows = await self._q("""
+            SELECT user_id, COUNT(DISTINCT DATE(clicked_at)) as visit_days
+            FROM button_clicks
+            WHERE clicked_at >= datetime('now', '-30 days')
+            GROUP BY user_id
+        """)
+        if not rows:
+            return "Нет данных."
+        once  = sum(1 for r in rows if r['visit_days'] == 1)
+        multi = sum(1 for r in rows if r['visit_days'] > 1)
+        loyal = sum(1 for r in rows if r['visit_days'] >= 5)
+        return (
+            f"<b>Возвращаемость (30 дней):</b>\n\n"
+            f"Заходили 1 раз: {once}\n"
+            f"Возвращались: {multi}\n"
+            f"Лояльные (5+ дней): {loyal}"
+        )
+
+    async def requests_stats(self) -> str:
+        rows = await self._q("""
+            SELECT status, COUNT(*) as cnt FROM requests GROUP BY status
+        """)
+        if not rows:
+            return "Заявок нет."
+        stats = {r['status']: r['cnt'] for r in rows}
+        total = sum(stats.values())
+        approved = stats.get('approved', 0)
+        rejected = stats.get('rejected', 0)
+        pending  = stats.get('pending', 0)
+        conv     = int(approved / total * 100) if total > 0 else 0
+        return (
+            f"<b>Заявки на практику:</b>\n\n"
+            f"Всего: {total}\n"
+            f"Одобрено: {approved}\n"
+            f"Отклонено: {rejected}\n"
+            f"Ожидают: {pending}\n"
+            f"Конверсия: {conv}%"
+        )
+
+    async def get_rental_slots(self, days: int = 30):
+        import asyncio, sys
+        sys.path.insert(0, '/root/bots')
+        try:
+            from google.oauth2.service_account import Credentials
+            from googleapiclient.discovery import build
+            from datetime import datetime, timedelta
+            from collections import defaultdict
+
+            CALENDAR_KEY_FILE = "/root/bots/google-key.json"
+            CALENDAR_ID = "..."
+            HALL_PRICES = {
+                "morning_weekday": {"label": "Утро 10-14 (будни)", "price": 2000},
+                "day_weekday":     {"label": "День 14-18 (будни)", "price": 2500},
+                "evening_weekday": {"label": "Вечер 18-23 (будни)", "price": 3200},
+                "weekend":         {"label": "Выходные 10-23", "price": 3000},
+            }
+
+            def get_slot_price(dt):
+                wd = dt.weekday()
+                h = dt.hour
+                if wd >= 5:
+                    return HALL_PRICES["weekend"]["price"], HALL_PRICES["weekend"]["label"]
+                if 10 <= h < 14:
+                    return HALL_PRICES["morning_weekday"]["price"], HALL_PRICES["morning_weekday"]["label"]
+                if 14 <= h < 18:
+                    return HALL_PRICES["day_weekday"]["price"], HALL_PRICES["day_weekday"]["label"]
+                if 18 <= h < 23:
+                    return HALL_PRICES["evening_weekday"]["price"], HALL_PRICES["evening_weekday"]["label"]
+                return 0, ""
+
+            creds = Credentials.from_service_account_file(
+                CALENDAR_KEY_FILE,
+                scopes=["https://www.googleapis.com/auth/calendar.readonly"]
+            )
+            service = build("calendar", "v3", credentials=creds)
+            now = datetime.utcnow().isoformat() + "Z"
+            end_dt = (datetime.utcnow() + timedelta(days=days)).isoformat() + "Z"
+            start_dt = (datetime.utcnow() - timedelta(days=days)).isoformat() + "Z"
+
+            loop = asyncio.get_event_loop()
+            events_result = await loop.run_in_executor(
+                None,
+                lambda: service.events().list(
+                    calendarId=CALENDAR_ID,
+                    timeMin=start_dt, timeMax=now,
+                    singleEvents=True, orderBy="startTime"
+                ).execute()
+            )
+
+            items = events_result.get("items", [])
+            total = 0
+            by_tariff = {}
+            for item in items:
+                start = item["start"].get("dateTime", item["start"].get("date", ""))
+                try:
+                    dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+                    price, label = get_slot_price(dt)
+                    if price > 0:
+                        total += price
+                        if label not in by_tariff:
+                            by_tariff[label] = {"count": 0, "sum": 0}
+                        by_tariff[label]["count"] += 1
+                        by_tariff[label]["sum"] += price
+                except Exception:
+                    pass
+            return total, by_tariff
+        except Exception as e:
+            return 0, {}
+
+    async def revenue_summary(self, days: int = 30) -> str:
+        rental_total, by_tariff = await self.get_rental_slots(days)
+
+        rows = await self._q(
+            "SELECT COUNT(*) as cnt FROM requests WHERE status IN ('approved','completed')"
+        )
+        practice_cnt = rows[0]["cnt"] if rows else 0
+        practice_rev = practice_cnt * 300
+        total = rental_total + practice_rev
+
+        msg = f"<b>Выручка (последние {days} дней):</b>\n\n"
+        msg += "<b>Аренда зала:</b>\n"
+        if by_tariff:
+            for label, data in by_tariff.items():
+                msg += f"• {label}: {data['count']} слот × {data['sum']//data['count']:,} = <b>{data['sum']:,} руб</b>\n"
+        else:
+            msg += "Данных нет (нет событий за период)\n"
+        msg += f"\n<b>Свободная практика:</b>\n"
+        msg += f"{practice_cnt} заявок × 300 руб = <b>{practice_rev:,} руб</b>\n"
+        msg += f"\n<b>ИТОГО: {total:,} руб</b>"
+        return msg
+
+    async def products_list(self) -> str:
+        rows = await self._q("SELECT name, price FROM products WHERE is_active=1")
+        if not rows:
+            return "Товаров нет."
+        msg = "<b>Товары ZalDena:</b>\n\n"
+        for r in rows:
+            sold_rows = await self._q(
+                "SELECT COUNT(*) as cnt FROM payments WHERE caption LIKE ?",
+                (f"%{r['name']}%",)
+            )
+            sold = sold_rows[0]["cnt"] if sold_rows else 0
+            revenue = sold * r['price']
+            msg += f"{r['name']} — {int(r['price'])} руб"
+            if sold > 0:
+                msg += f" | продано: {sold} шт, выручка: {int(revenue)} руб"
+            msg += "\n"
+        return msg
+
+    async def revenue_full_summary(self, days: int = 30) -> str:
+        products = await self._q("SELECT name, price FROM products WHERE is_active=1")
+        goods_total = 0
+        goods_lines = []
+        for r in products:
+            sold_rows = await self._q(
+                "SELECT COUNT(*) as cnt FROM payments WHERE caption LIKE ?",
+                (f"%{r['name']}%",)
+            )
+            cnt = sold_rows[0]["cnt"] if sold_rows else 0
+            if cnt > 0:
+                rev = cnt * r['price']
+                goods_total += rev
+                goods_lines.append(f"  • {r['name']}: {cnt} шт × {int(r['price'])} = {int(rev)} руб")
+
+        practice_rows = await self._q(
+            "SELECT COUNT(*) as cnt FROM requests WHERE status IN ('approved','completed')"
+        )
+        practice_cnt = practice_rows[0]["cnt"] if practice_rows else 0
+        practice_rev = practice_cnt * 300
+
+        rental_total = 0
+        rental_lines = []
+        try:
+            rental_total, by_tariff = await self.get_rental_slots(days)
+            for label, data in by_tariff.items():
+                avg = data["sum"] // data["count"] if data["count"] else 0
+                rental_lines.append(f"  • {label}: {data['count']} слот × {avg:,} = {data['sum']:,} руб")
+        except Exception:
+            rental_lines.append("  • Данные календаря недоступны")
+
+        total = goods_total + practice_rev + rental_total
+
+        msg = f"<b>Полная выручка (последние {days} дней):</b>\n\n"
+        msg += "<b>Товары:</b>\n"
+        if goods_lines:
+            msg += "\n".join(goods_lines) + "\n"
+        else:
+            msg += "  • Продаж нет\n"
+        msg += f"  Итого товары: <b>{int(goods_total):,} руб</b>\n\n"
+
+        msg += "<b>Свободная практика:</b>\n"
+        msg += f"  • {practice_cnt} заявок × 300 руб = <b>{int(practice_rev):,} руб</b>\n\n"
+
+        msg += "<b>Аренда зала:</b>\n"
+        if rental_lines:
+            msg += "\n".join(rental_lines) + "\n"
+        msg += f"  Итого аренда: <b>{int(rental_total):,} руб</b>\n\n"
+
+        msg += f"<b>ИТОГО: {int(total):,} руб</b>"
+        return msg
+
+    async def payments_by_month(self) -> str:
+        rows = await self._q("""
+            SELECT strftime('%Y-%m', timestamp) as month,
+                   category, COUNT(*) as cnt
+            FROM payments
+            GROUP BY month, category
+            ORDER BY month DESC LIMIT 30
+        """)
+        if not rows:
+            return "Оплат нет."
+        msg = "<b>Оплаты по месяцам:</b>\n\n"
+        months: dict = {}
+        for r in rows:
+            m = r['month']
+            if m not in months:
+                months[m] = {}
+            months[m][r['category']] = r['cnt']
+        for m, cats in months.items():
+            msg += f"<b>{m}</b>\n"
+            for cat, cnt in cats.items():
+                msg += f"  {cat}: {cnt} чек(ов)\n"
+            msg += "\n"
+        return msg
+
+    async def events_stats(self) -> str:
+        rows = await self._q("""
+            SELECT e.title, e.date_str, e.price,
+                   COUNT(es.id) as signups
+            FROM events e
+            LEFT JOIN event_signups es ON e.id = es.event_id
+            GROUP BY e.id ORDER BY e.date_str DESC LIMIT 20
+        """)
+        if not rows:
+            return "Мероприятий нет."
+        msg = "<b>Мероприятия:</b>\n\n"
+        for r in rows:
+            revenue = r['signups'] * r['price']
+            msg += f"<b>{r['title']}</b> {r['date_str']}\n"
+            msg += f"  Записей: {r['signups']}, выручка: {revenue:.0f} руб.\n\n"
+        return msg
+
+    async def peak_hours(self) -> str:
+        rows = await self._q("""
+            SELECT strftime('%H', clicked_at) as hour, COUNT(*) as cnt
+            FROM button_clicks
+            WHERE clicked_at >= datetime('now', '-30 days')
+            GROUP BY hour ORDER BY hour
+        """)
+        if not rows:
+            return "Нет данных."
+        max_cnt = max(r['cnt'] for r in rows)
+        msg = "<b>Пиковые часы активности (30 дней):</b>\n\n"
+        for r in rows:
+            bar_len = int(r['cnt'] / max_cnt * 8)
+            bar = "█" * bar_len
+            msg += f"{r['hour']}:00  {bar}  {r['cnt']}\n"
+        return msg
+
+    async def weekday_activity(self) -> str:
+        rows = await self._q("""
+            SELECT strftime('%w', clicked_at) as wd, COUNT(*) as cnt
+            FROM button_clicks
+            WHERE clicked_at >= datetime('now', '-30 days')
+            GROUP BY wd ORDER BY wd
+        """)
+        days_ru = ["Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"]
+        if not rows:
+            return "Нет данных."
+        max_cnt = max(r['cnt'] for r in rows)
+        msg = "<b>Активность по дням недели:</b>\n\n"
+        for r in rows:
+            bar_len = int(r['cnt'] / max_cnt * 10)
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+            day_name = days_ru[int(r['wd'])]
+            msg += f"{day_name}  {bar}  {r['cnt']}\n"
+        return msg
+
+    async def revenue_from_slots(self, days: int = 7) -> str:
+        rows = await self._q("""
+            SELECT r.date, r.status
+            FROM requests r
+            WHERE r.status IN ('approved','completed')
+              AND datetime(r.date, 'localtime') >= datetime('now', ?, 'localtime')
+            ORDER BY r.date
+        """, (f"-{days} days",))
+
+        if not rows:
+            return f"За последние {days} дней одобренных записей нет."
+
+        total_revenue = 0
+        by_tariff: dict = {}
+        slot_count = 0
+
+        for row in rows:
+            date_raw = row["date"]
+            try:
+                date_part, time_part = date_raw.split(" ")
+            except Exception:
+                continue
+            price, label = get_slot_price(date_part, time_part)
+            total_revenue += price
+            slot_count += 1
+            by_tariff[label] = by_tariff.get(label, {"count": 0, "sum": 0})
+            by_tariff[label]["count"] += 1
+            by_tariff[label]["sum"] += price
+
+        practice_rows = await self._q("""
+            SELECT COUNT(*) as cnt FROM payments
+            WHERE category = 'practice'
+              AND datetime(timestamp) >= datetime('now', ?)
+        """, (f"-{days} days",))
+        practice_cnt = practice_rows[0]["cnt"] if practice_rows else 0
+        practice_rev = practice_cnt * HALL_PRICES["practice"]["price"]
+        total_revenue += practice_rev
+
+        msg = f"<b>Расчётная выручка за {days} дней:</b>\n\n"
+        for label, data in by_tariff.items():
+            msg += f"• {label}\n  {data['count']} слот(ов) × {data['sum']//data['count']:,} руб = <b>{data['sum']:,} руб</b>\n"
+        if practice_cnt:
+            msg += f"• Свободная практика\n  {practice_cnt} оплат × 300 руб = <b>{practice_rev:,} руб</b>\n"
+        msg += f"\n<b>Итого: {total_revenue:,} руб</b>\n"
+        msg += f"<i>Слотов аренды: {slot_count} | Практик: {practice_cnt}</i>"
+        return msg
+
+
+    async def occupancy_report(self, days: int = 7) -> str:
+        rows = await self._q("""
+            SELECT DATE(datetime(r.date, 'localtime')) as day,
+                   COUNT(*) as cnt,
+                   SUM(CASE WHEN r.status IN ('approved','completed') THEN 1 ELSE 0 END) as approved,
+                   SUM(CASE WHEN r.status='rejected' THEN 1 ELSE 0 END) as rejected,
+                   SUM(CASE WHEN r.status='pending'  THEN 1 ELSE 0 END) as pending
+            FROM requests r
+            WHERE datetime(r.date, 'localtime') >= datetime('now', ?)
+            GROUP BY day ORDER BY day
+        """, (f"-{days} days",))
+
+        if not rows:
+            return f"Заявок за {days} дней нет."
+
+        msg = f"<b>Загрузка зала по дням (последние {days} дней):</b>\n\n"
+        for r in rows:
+            bar_len = min(10, r["approved"])
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+            msg += (f"<b>{r['day']}</b>  {bar}\n"
+                    f"{r['approved']} одобрено  "
+                    f"{r['rejected']} откл.  "
+                    f"{r['pending']} ожид.\n")
+        return msg
+
+    async def cancellation_rate(self, days: int = 30) -> str:
+        rows = await self._q("""
+            SELECT
+                COUNT(*) as total,
+                SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) as approved,
+                SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) as rejected,
+                SUM(CASE WHEN status='pending'  THEN 1 ELSE 0 END) as pending
+            FROM requests
+            WHERE datetime(date, 'localtime') >= datetime('now', ?)
+        """, (f"-{days} days",))
+
+        if not rows or not rows[0]["total"]:
+            return "Данных для расчёта нет."
+
+        r = rows[0]
+        total = r["total"]
+        rate = round(r["rejected"] / total * 100) if total else 0
+        conv = round(r["approved"] / total * 100) if total else 0
+        bar_ok  = "█" * (conv  // 10) + "░" * (10 - conv  // 10)
+        bar_bad = "█" * (rate  // 10) + "░" * (10 - rate  // 10)
+
+        return (
+            f"<b>Конверсия заявок за {days} дней:</b>\n\n"
+            f"Всего заявок: {total}\n\n"
+            f"Одобрено:   {bar_ok}  {r['approved']} ({conv}%)\n"
+            f"Отклонено:  {bar_bad}  {r['rejected']} ({rate}%)\n"
+            f"Ожидают:   {r['pending']}\n\n"
+            f"<i>Для диплома: conversion rate = {conv}%, cancellation rate = {rate}%</i>"
+        )
+
+
+    async def client_segments(self) -> str:
+        rows = await self._q("""
+            SELECT u.fio, u.username,
+                   COUNT(r.id) as total_requests,
+                   SUM(CASE WHEN r.status IN ('approved','completed') THEN 1 ELSE 0 END) as visits
+            FROM users u
+            LEFT JOIN requests r ON u.user_id = r.user_id
+            GROUP BY u.user_id
+            ORDER BY visits DESC
+        """)
+        if not rows:
+            return "Клиентов нет."
+
+        vip = [r for r in rows if r["visits"] >= 5]
+        regular = [r for r in rows if 2 <= r["visits"] < 5]
+        new_ = [r for r in rows if r["visits"] <= 1]
+
+        msg = "👥 <b>Сегменты клиентов (по посещениям):</b>\n\n"
+        msg += f"VIP (5+ визитов): {len(vip)} чел.\n"
+        for c in vip[:5]:
+            nick = f"@{c['username']}" if c["username"] else ""
+            msg += f"  • {c['fio']} {nick} — {c['visits']} визитов\n"
+        msg += f"\n🔄 Постоянные (2-4 визита): {len(regular)} чел.\n"
+        msg += f"🆕 Новые (0-1 визит): {len(new_)} чел.\n"
+        msg += f"\n<i>Всего клиентов в базе: {len(rows)}</i>"
+        return msg
+
+
+    async def funnel(self) -> str:
+        total_users = (await self._q("SELECT COUNT(*) as cnt FROM users"))[0]["cnt"]
+        made_request = (await self._q(
+            "SELECT COUNT(DISTINCT user_id) as cnt FROM requests"
+        ))[0]["cnt"]
+        approved = (await self._q(
+            "SELECT COUNT(DISTINCT user_id) as cnt FROM requests WHERE status IN ('approved','completed')"
+        ))[0]["cnt"]
+        paid = (await self._q(
+            "SELECT COUNT(DISTINCT user_id) as cnt FROM payments WHERE category='practice'"
+        ))[0]["cnt"]
+
+        def pct(a, b): return round(a / b * 100) if b else 0
+        bar = lambda p: "█" * (p // 10) + "░" * (10 - p // 10)
+
+        return (
+            f" <b>Воронка (всё время):</b>\n\n"
+            f"Зарегистрировались:  {total_users}\n"
+            f"Подали заявку:       {bar(pct(made_request,total_users))}  "
+            f"{made_request} ({pct(made_request,total_users)}%)\n"
+            f" Заявка одобрена:     {bar(pct(approved,made_request))}  "
+            f"{approved} ({pct(approved,made_request)}%)\n"
+            f" Оплатили:            {bar(pct(paid,approved))}  "
+            f"{paid} ({pct(paid,approved)}%)\n\n"
+            f"<i>Итоговая конверсия: {pct(paid,total_users)}% регистраций → оплата</i>"
+        )
+
+    async def client_lifecycle(self) -> str:
+        req_rows = await self._q("""
+            SELECT user_id,
+                   date as ts,
+                   CASE status
+                       WHEN 'approved' THEN 'APPROVED'
+                       WHEN 'rejected' THEN 'REJECTED'
+                       ELSE 'REQUESTED'
+                   END as event
+            FROM requests
+            ORDER BY user_id, date
+        """)
+        pay_rows = await self._q("""
+            SELECT user_id,
+                   timestamp as ts,
+                   'PAID' as event
+            FROM payments
+            WHERE category = 'practice'
+            ORDER BY user_id, timestamp
+        """)
+
+        from collections import defaultdict
+        user_events: dict = defaultdict(list)
+        for r in req_rows:
+            user_events[r["user_id"]].append(r["event"])
+        for r in pay_rows:
+            user_events[r["user_id"]].append(r["event"])
+
+        path_counter: dict = defaultdict(int)
+        for uid, events in user_events.items():
+            deduped = [events[0]]
+            for e in events[1:]:
+                if e != deduped[-1]:
+                    deduped.append(e)
+            path = " → ".join(deduped[:5]) 
+            path_counter[path] += 1
+
+        if not path_counter:
+            return "Данных для анализа путей нет."
+
+        sorted_paths = sorted(path_counter.items(), key=lambda x: x[1], reverse=True)
+
+        total_clients = len(user_events)
+        msg = f"<b>Пути клиентов (Process Discovery):</b>\n\n"
+        msg += f"Проанализировано клиентов: {total_clients}\n\n"
+        msg += "<b>Топ паттернов:</b>\n"
+        for path, cnt in sorted_paths[:8]:
+            pct = round(cnt / total_clients * 100)
+            bar_len = min(10, pct // 10)
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+            msg += f"{bar} {pct}%  ({cnt} чел.)\n<i>{path}</i>\n\n"
+
+        one_and_gone = sum(1 for events in user_events.values() if len(events) == 1)
+        returned = sum(1 for events in user_events.values() if len(set(events)) >= 2)
+        msg += (
+            f"<b>Итого:</b>\n"
+            f"Один визит и не вернулись: {one_and_gone} ({round(one_and_gone/total_clients*100) if total_clients else 0}%)\n"
+            f"Совершили 2+ разных действия: {returned} ({round(returned/total_clients*100) if total_clients else 0}%)\n\n"
+            f"<i>Метод: event log aggregation по van der Aalst (2016)</i>"
+        )
+        return msg
+
+    async def full_report(self) -> list[str]:
+        parts = [
+            await self.total_users(),
+            await self.top_buttons(30),
+            await self.buttons_by_day(14),
+            await self.peak_hours(),
+            await self.weekday_activity(),
+            await self.returning_users(),
+            await self.top_users(30),
+            await self.requests_stats(),
+            await self.payments_by_month(),
+            await self.events_stats(),
+        ]
+        return parts
+
+    async def event_log_summary(self, days: int = 7) -> str:
+        rows = await self._q("""
+            SELECT event_type, COUNT(*) as cnt, MAX(created_at) as last_seen
+            FROM event_log WHERE created_at >= datetime('now', ?)
+            GROUP BY event_type ORDER BY cnt DESC
+        """, (f"-{days} days",))
+        if not rows:
+            return f"Событий в event log за {days} дней нет."
+        total = sum(r["cnt"] for r in rows)
+        icons = {"BOOKING_APPROVED": "✅", "BOOKING_REJECTED": "❌", "PAYMENT_RECEIVED": "💰", "NO_SHOW": "🚫", "SERVICE_COMPLETED": "🎯"}
+        msg = f"<b>Event log за {days} дней:</b>\n\nВсего событий: {total}\n\n"
+        for r in rows:
+            icon = icons.get(r["event_type"], "•")
+            msg += f"{icon} {r['event_type']}: {r['cnt']}\n"
+        approved = next((r["cnt"] for r in rows if r["event_type"] == "BOOKING_APPROVED"), 0)
+        noshow = next((r["cnt"] for r in rows if r["event_type"] == "NO_SHOW"), 0)
+        if approved > 0:
+            ns_rate = round(noshow / approved * 100)
+            msg += f"\n<i>No-show rate: {noshow}/{approved} = {ns_rate}%</i>"
+        return msg    
+
+    async def revenue_from_slots(self, days: int = 30) -> str:
+        rental_rows = await self._q("""
+            SELECT date, time FROM schedule
+            WHERE date >= date('now', ?)
+            ORDER BY date, time
+        """, (f"-{days} days",))
+
+        total_rental = 0
+        by_tariff: dict = {}
+
+        for row in rental_rows:
+            date_str = row["date"]   
+            time_str = row["time"]  
+            try:
+                if "-" in date_str:
+                    dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
+                    date_display = dt.strftime("%d.%m.%Y")
+                else:
+                    dt = datetime.strptime(f"{date_str} {time_str}", "%d.%m.%Y %H:%M")
+                    date_display = date_str
+            except Exception:
+                continue
+            price, label = get_slot_price(dt.strftime("%d.%m.%Y"), time_str)
+            if price == 0:
+                continue
+            total_rental += price
+            by_tariff[label] = by_tariff.get(label, {"count": 0, "sum": 0})
+            by_tariff[label]["count"] += 1
+            by_tariff[label]["sum"] += price
+
+        practice_rows = await self._q("""
+            SELECT COUNT(*) as cnt FROM requests
+            WHERE status = 'approved'
+              AND date >= date('now', ?)
+        """, (f"-{days} days",))
+        practice_cnt = practice_rows[0]["cnt"] if practice_rows else 0
+        practice_rev = practice_cnt * 300
+
+        total = total_rental + practice_rev
+
+        msg = f" <b>Выручка за {days} дней:</b>\n\n"
+        msg += "<b>Аренда зала:</b>\n"
+        if by_tariff:
+            for label, data in by_tariff.items():
+                avg = data['sum'] // data['count']
+                msg += f"• {label}\n  {data['count']} слот(ов) × {avg:,} руб = <b>{data['sum']:,} руб</b>\n"
+        else:
+            msg += " Слотов аренды нет\n"
+
+        msg += f"\n<b>Свободная практика:</b>\n"
+        msg += f"• {practice_cnt} одобренных заявок × 300 руб = <b>{practice_rev:,} руб</b>\n"
+        msg += f"\n<b>Итого: {total:,} руб</b>"
+        return msg
+
+    async def occupancy_report(self, days: int = 7) -> str:
+        rows = await self._q("""
+            SELECT DATE(datetime(r.date, 'localtime')) as day,
+                   COUNT(*) as cnt,
+                   SUM(CASE WHEN r.status IN ('approved','completed') THEN 1 ELSE 0 END) as approved,
+                   SUM(CASE WHEN r.status='rejected' THEN 1 ELSE 0 END) as rejected,
+                   SUM(CASE WHEN r.status='pending'  THEN 1 ELSE 0 END) as pending
+            FROM requests r
+            WHERE datetime(r.date, 'localtime') >= datetime('now', ?)
+            GROUP BY day ORDER BY day
+        """, (f"-{days} days",))
+
+        if not rows:
+            return f" Заявок за {days} дней нет."
+
+        msg = f" <b>Загрузка зала по дням (последние {days} дней):</b>\n\n"
+        for r in rows:
+            total = r["cnt"]
+            bar_len = min(10, r["approved"])
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+            msg += (f"<b>{r['day']}</b>  {bar}\n"
+                    f"{r['approved']} одобрено  "
+                    f"{r['rejected']} откл.  "
+                    f"{r['pending']} ожид.\n")
+        return msg
+
+    async def cancellation_rate(self, days: int = 30) -> str:
+        rows = await self._q("""
+            SELECT
+                COUNT(*) as total,
+                SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) as approved,
+                SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) as rejected,
+                SUM(CASE WHEN status='pending'  THEN 1 ELSE 0 END) as pending
+            FROM requests
+            WHERE datetime(date, 'localtime') >= datetime('now', ?)
+        """, (f"-{days} days",))
+
+        if not rows or not rows[0]["total"]:
+            return "Данных для расчёта нет."
+
+        r = rows[0]
+        total = r["total"]
+        rate = round(r["rejected"] / total * 100) if total else 0
+        conv = round(r["approved"] / total * 100) if total else 0
+
+        bar_ok  = "█" * (conv  // 10) + "░" * (10 - conv  // 10)
+        bar_bad = "█" * (rate  // 10) + "░" * (10 - rate  // 10)
+
+        return (
+            f"<b>Конверсия заявок за {days} дней:</b>\n\n"
+            f"Всего заявок: {total}\n\n"
+            f"Одобрено:   {bar_ok}  {r['approved']} ({conv}%)\n"
+            f"Отклонено:  {bar_bad}  {r['rejected']} ({rate}%)\n"
+            f"Ожидают:   {r['pending']}\n\n"
+            f"<i>Для диплома: conversion rate = {conv}%, cancellation rate = {rate}%</i>"
+        )
+
+    async def client_segments(self) -> str:
+        rows = await self._q("""
+            SELECT u.fio, u.username,
+                   COUNT(r.id) as total_requests,
+                   SUM(CASE WHEN r.status IN ('approved','completed') THEN 1 ELSE 0 END) as visits
+            FROM users u
+            LEFT JOIN requests r ON u.user_id = r.user_id
+            GROUP BY u.user_id
+            ORDER BY visits DESC
+        """)
+        if not rows:
+            return "Клиентов нет."
+
+        vip = [r for r in rows if r["visits"] >= 5]
+        regular = [r for r in rows if 2 <= r["visits"] < 5]
+        new_ = [r for r in rows if r["visits"] <= 1]
+
+        msg = "<b>Сегменты клиентов (по посещениям):</b>\n\n"
+        msg += f"VIP (5+ визитов): {len(vip)} чел.\n"
+        for c in vip[:5]:
+            nick = f"@{c['username']}" if c["username"] else ""
+            msg += f"  • {c['fio']} {nick} — {c['visits']} визитов\n"
+        msg += f"\nПостоянные (2-4 визита): {len(regular)} чел.\n"
+        msg += f"Новые (0-1 визит): {len(new_)} чел.\n"
+        msg += f"\n<i>Всего клиентов в базе: {len(rows)}</i>"
+        return msg
+
+    async def funnel(self) -> str:
+        total_users = (await self._q("SELECT COUNT(*) as cnt FROM users"))[0]["cnt"]
+        made_request = (await self._q(
+            "SELECT COUNT(DISTINCT user_id) as cnt FROM requests"
+        ))[0]["cnt"]
+        approved = (await self._q(
+            "SELECT COUNT(DISTINCT user_id) as cnt FROM requests WHERE status IN ('approved','completed')"
+        ))[0]["cnt"]
+        paid = (await self._q(
+            "SELECT COUNT(DISTINCT user_id) as cnt FROM payments WHERE category='practice'"
+        ))[0]["cnt"]
+
+        def pct(a, b): return round(a / b * 100) if b else 0
+
+        bar = lambda p: "█" * (p // 10) + "░" * (10 - p // 10)
+
+        return (
+            f"<b>Воронка (всё время):</b>\n\n"
+            f"Зарегистрировались:  {total_users}\n"
+            f"Подали заявку:       {bar(pct(made_request,total_users))}  "
+            f"{made_request} ({pct(made_request,total_users)}%)\n"
+            f"Заявка одобрена:     {bar(pct(approved,made_request))}  "
+            f"{approved} ({pct(approved,made_request)}%)\n"
+            f"Оплатили:            {bar(pct(paid,approved))}  "
+            f"{paid} ({pct(paid,approved)}%)\n\n"
+            f"<i>Итоговая конверсия: {pct(paid,total_users)}% регистраций → оплата</i>"
+        )
+
+    async def products_list(self) -> str:
+        rows = await self._q("SELECT name, price FROM products WHERE is_active=1")
+        if not rows:
+            return "Товаров нет."
+        msg = "<b>Товары (ZalDena):</b>\n\n"
+        for r in rows:
+            msg += f"• {r['name']} — {r['price']:.0f} руб\n"
+        return msg
+
+zd_analytics = ZalDenaAnalytics()
+class Database:
+    def __init__(self, path="bot.db"):
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.cursor = self.conn.cursor()
+        self.cursor.execute("PRAGMA journal_mode=WAL")
+        self.create_tables()
+
+    def create_tables(self):
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS businesses(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER,
+            name TEXT,
+            legal_status TEXT,
+            tax_system TEXT,
+            employees_count INTEGER DEFAULT 0,
+            annual_revenue REAL DEFAULT 0,
+            industry TEXT,
+            other_industry TEXT
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users(
+            telegram_id INTEGER PRIMARY KEY,
+            business_id INTEGER,
+            role TEXT,
+            full_name TEXT,
+            phone TEXT,
+            email TEXT
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS services(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            name TEXT,
+            price REAL
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS employees(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            full_name TEXT,
+            position TEXT,
+            telegram_id INTEGER
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS appointments(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            client_name TEXT,
+            client_phone TEXT,
+            client_telegram_id INTEGER,
+            service_id INTEGER,
+            employee_id INTEGER,
+            appointment_date TEXT,
+            appointment_time TEXT,
+            status TEXT DEFAULT 'active',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS products(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            name TEXT,
+            price REAL,
+            quantity INTEGER DEFAULT 0
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS kpis(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            employee_id INTEGER,
+            metric_name TEXT,
+            target_value REAL,
+            period TEXT DEFAULT 'daily'
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS kpi_logs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            employee_id INTEGER,
+            kpi_id INTEGER,
+            actual_value REAL,
+            log_date TEXT,
+            note TEXT
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS transactions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            type TEXT,
+            amount REAL,
+            category TEXT,
+            description TEXT,
+            client_telegram_id INTEGER,
+            appointment_id INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS reminders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            title TEXT,
+            remind_at TEXT,
+            repeat TEXT DEFAULT 'none',
+            sent INTEGER DEFAULT 0
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS plans(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            period TEXT,
+            period_label TEXT,
+            target_revenue REAL DEFAULT 0,
+            target_clients INTEGER DEFAULT 0,
+            target_services INTEGER DEFAULT 0,
+            note TEXT
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS payment_settings(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER UNIQUE,
+            bank_details TEXT,
+            prepayment_required INTEGER DEFAULT 0,
+            prepayment_services TEXT,
+            receipt_group_id INTEGER
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS passes(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            client_name TEXT,
+            client_telegram_id INTEGER,
+            pass_type TEXT,
+            total_visits INTEGER,
+            used_visits INTEGER DEFAULT 0,
+            purchase_date TEXT,
+            expiry_date TEXT,
+            status TEXT DEFAULT 'active'
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS custom_buttons(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            button_label TEXT,
+            action_type TEXT,
+            action_data TEXT
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS service_schedule(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            service_id INTEGER,
+            employee_id INTEGER,
+            work_days TEXT,
+            start_time TEXT,
+            end_time TEXT
+        )""")
+
+        try:
+            self.cursor.execute("ALTER TABLE services ADD COLUMN duration_minutes INTEGER DEFAULT 60")
+        except:
+            pass
+
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS work_schedule(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER UNIQUE,
+            work_days TEXT DEFAULT 'Пн-Вс',
+            start_time TEXT DEFAULT '09:00',
+            end_time TEXT DEFAULT '21:00',
+            lunch_start TEXT DEFAULT '13:00',
+            lunch_end TEXT DEFAULT '14:00'
+        )""")
+
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS employee_status(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            employee_id INTEGER,
+            status_type TEXT,
+            date_from TEXT,
+            date_to TEXT,
+            note TEXT
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            title TEXT,
+            description TEXT,
+            assigned_to_id INTEGER,
+            assigned_to_name TEXT,
+            deadline TEXT,
+            status TEXT DEFAULT 'open',
+            created_by INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            done_at TIMESTAMP
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS pnl_entries(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            period TEXT,
+            revenue REAL DEFAULT 0,
+            cogs REAL DEFAULT 0,
+            salary REAL DEFAULT 0,
+            rent REAL DEFAULT 0,
+            marketing REAL DEFAULT 0,
+            other_expense REAL DEFAULT 0,
+            note TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )""")
+        self.cursor.execute("""
+        CREATE TABLE IF NOT EXISTS quick_cash(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            amount REAL,
+            direction TEXT,
+            label TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )""")
+        self.cursor.executescript("""
+            -- appointments читает из requests ZalDena
+            CREATE VIEW IF NOT EXISTS appointments AS
+            SELECT
+                r.id                    AS id,
+                1                       AS business_id,
+                u.fio                   AS client_name,
+                ''                      AS client_phone,
+                r.user_id               AS client_telegram_id,
+                NULL                    AS service_id,
+                NULL                    AS employee_id,
+                DATE(r.date)            AS appointment_date,
+                SUBSTR(r.date, 12, 5)   AS appointment_time,
+                CASE r.status
+                    WHEN 'approved'  THEN 'active'
+                    WHEN 'rejected'  THEN 'cancelled'
+                    ELSE r.status
+                END                     AS status,
+                r.date                  AS created_at
+            FROM requests r
+            LEFT JOIN users u ON r.user_id = u.user_id;
+
+            -- transactions читает из payments ZalDena
+            CREATE VIEW IF NOT EXISTS transactions AS
+            SELECT
+                p.id                    AS id,
+                1                       AS business_id,
+                'income'                AS type,
+                0                       AS amount,
+                p.category              AS category,
+                p.caption               AS description,
+                p.user_id               AS client_telegram_id,
+                NULL                    AS appointment_id,
+                p.timestamp             AS created_at
+            FROM payments p;
+
+            -- clients читает из users ZalDena
+            CREATE VIEW IF NOT EXISTS clients AS
+            SELECT
+                user_id                 AS id,
+                fio                     AS client_name,
+                username                AS client_phone,
+                user_id                 AS client_telegram_id
+            FROM users;
+        """)
+        self.conn.commit()
+
+    def get_user(self, telegram_id):
+        self.cursor.execute("SELECT role, business_id FROM users WHERE telegram_id=?", (telegram_id,))
+        return self.cursor.fetchone()
+
+    def get_business(self, owner_id):
+        self.cursor.execute("SELECT * FROM businesses WHERE owner_id=?", (owner_id,))
+        return self.cursor.fetchone()
+
+    def add_business(self, owner_id, name, legal_status=None, tax_system=None,
+                     employees_count=None, industry=None):
+        self.cursor.execute("""
+            INSERT INTO businesses(
+                owner_id, name, legal_status, tax_system,
+                employees_count, industry
+            ) VALUES(?,?,?,?,?,?)
+        """, (owner_id, name, legal_status, tax_system, employees_count, industry))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def add_user(self, telegram_id, business_id, role, full_name, phone, email):
+        self.cursor.execute(
+            "INSERT INTO users(telegram_id, business_id, role, full_name, phone, email) VALUES(?,?,?,?,?,?)",
+            (telegram_id, business_id, role, full_name, phone, email)
+        )
+        self.conn.commit()
+
+    def get_employees(self, business_id):
+        self.cursor.execute("SELECT id, full_name FROM employees WHERE business_id=?", (business_id,))
+        return self.cursor.fetchall()
+
+    def add_employee(self, business_id, full_name, position, telegram_id=None):
+        self.cursor.execute("""
+        INSERT INTO employees(business_id, full_name, position, telegram_id)
+        VALUES(?,?,?,?)
+        """, (business_id, full_name, position, telegram_id))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def create_appointment(self, business_id, client_name, client_phone, client_telegram_id,
+                           service_id, employee_id, appointment_date, appointment_time):
+        self.cursor.execute("""
+        INSERT INTO appointments(
+            business_id, client_name, client_phone, client_telegram_id,
+            service_id, employee_id, appointment_date, appointment_time
+        ) VALUES(?,?,?,?,?,?,?,?)
+        """, (business_id, client_name, client_phone, client_telegram_id,
+              service_id, employee_id, appointment_date, appointment_time))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_appointments_by_employee(self, employee_id, date):
+        self.cursor.execute("""
+        SELECT appointment_time FROM appointments
+        WHERE employee_id=? AND appointment_date=? AND status='active'
+        """, (employee_id, date))
+        return [row[0] for row in self.cursor.fetchall()]
+
+    def get_services(self, business_id):
+        self.cursor.execute("SELECT id, name, price FROM services WHERE business_id=?", (business_id,))
+        return self.cursor.fetchall()
+
+    def get_products(self, business_id):
+        self.cursor.execute("SELECT id, name, price FROM products WHERE business_id=?", (business_id,))
+        return self.cursor.fetchall()
+
+    def add_product(self, business_id, name, price, quantity=0):
+        self.cursor.execute("""
+        INSERT INTO products(business_id, name, price, quantity)
+        VALUES(?,?,?,?)
+       """, (business_id, name, price, quantity))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def update_product_quantity(self, product_id, quantity):
+        self.cursor.execute("UPDATE products SET quantity = quantity - ? WHERE id = ?", (quantity, product_id))
+        self.conn.commit()
+
+    def add_kpi(self, business_id, employee_id, metric_name, target_value, period):
+        self.cursor.execute("""
+        INSERT INTO kpis(business_id, employee_id, metric_name, target_value, period)
+        VALUES(?,?,?,?,?)""", (business_id, employee_id, metric_name, target_value, period))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_kpis(self, business_id, employee_id=None):
+        if employee_id:
+            self.cursor.execute("""
+            SELECT k.id, e.full_name, k.metric_name, k.target_value, k.period
+            FROM kpis k JOIN employees e ON k.employee_id=e.id
+            WHERE k.business_id=? AND k.employee_id=?""", (business_id, employee_id))
+        else:
+            self.cursor.execute("""
+            SELECT k.id, e.full_name, k.metric_name, k.target_value, k.period
+            FROM kpis k JOIN employees e ON k.employee_id=e.id
+            WHERE k.business_id=?""", (business_id,))
+        return self.cursor.fetchall()
+
+    def log_kpi(self, business_id, employee_id, kpi_id, actual_value, note=""):
+        date = datetime.now().strftime("%d.%m.%Y")
+        self.cursor.execute("""
+        INSERT INTO kpi_logs(business_id, employee_id, kpi_id, actual_value, log_date, note)
+        VALUES(?,?,?,?,?,?)""", (business_id, employee_id, kpi_id, actual_value, date, note))
+        self.conn.commit()
+
+    def get_kpi_report(self, business_id, date=None):
+        if not date:
+            date = datetime.now().strftime("%d.%m.%Y")
+        self.cursor.execute("""
+        SELECT e.full_name, k.metric_name, k.target_value, kl.actual_value, kl.note
+        FROM kpi_logs kl
+        JOIN kpis k ON kl.kpi_id=k.id
+        JOIN employees e ON kl.employee_id=e.id
+        WHERE kl.business_id=? AND kl.log_date=?""", (business_id, date))
+        return self.cursor.fetchall()
+
+    def add_transaction(self, business_id, tx_type, amount, category, description="", client_id=None, appt_id=None):
+        self.cursor.execute("""
+        INSERT INTO transactions(business_id, type, amount, category, description, client_telegram_id, appointment_id)
+        VALUES(?,?,?,?,?,?,?)""", (business_id, tx_type, amount, category, description, client_id, appt_id))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_finance_summary(self, business_id, start_date, end_date):
+        self.cursor.execute("""
+        SELECT type, category, SUM(amount) as total, COUNT(*) as cnt
+        FROM transactions
+        WHERE business_id=? AND DATE(created_at) BETWEEN DATE(?) AND DATE(?)
+        GROUP BY type, category""", (business_id, start_date, end_date))
+        return self.cursor.fetchall()
+
+    def get_top_services(self, business_id, start_date, end_date):
+        self.cursor.execute("""
+        SELECT s.name, COUNT(*) as cnt, SUM(s.price) as revenue
+        FROM appointments a JOIN services s ON a.service_id=s.id
+        WHERE a.business_id=? AND a.appointment_date BETWEEN ? AND ?
+        AND a.status='active'
+        GROUP BY s.id ORDER BY cnt DESC LIMIT 10""", (business_id, start_date, end_date))
+        return self.cursor.fetchall()
+
+    def get_cancellation_stats(self, business_id, start_date, end_date):
+        self.cursor.execute("""
+        SELECT client_name, COUNT(*) as cancels
+        FROM appointments
+        WHERE business_id=? AND appointment_date BETWEEN ? AND ?
+        AND status='cancelled'
+        GROUP BY client_name ORDER BY cancels DESC LIMIT 10""", (business_id, start_date, end_date))
+        return self.cursor.fetchall()
+
+    def get_revenue_by_period(self, business_id, months=6):
+        results = []
+        for i in range(months):
+            dt = datetime.now() - timedelta(days=30*i)
+            month = dt.strftime("%Y-%m")
+            self.cursor.execute("""
+            SELECT COALESCE(SUM(s.price),0)
+            FROM appointments a JOIN services s ON a.service_id=s.id
+            WHERE a.business_id=? AND strftime('%Y-%m', a.appointment_date)=?
+            AND a.status='active'""", (business_id, month))
+            rev = self.cursor.fetchone()[0]
+            self.cursor.execute("""
+            SELECT COALESCE(SUM(amount),0) FROM transactions
+            WHERE business_id=? AND type='expense' AND strftime('%Y-%m', created_at)=?
+            """, (business_id, month))
+            exp = self.cursor.fetchone()[0]
+            results.append((dt.strftime("%m.%Y"), rev, exp))
+        return list(reversed(results))
+
+    def set_plan(self, business_id, period, period_label, target_revenue, target_clients, target_services, note=""):
+        self.cursor.execute("""
+        INSERT OR REPLACE INTO plans(business_id, period, period_label, target_revenue, target_clients, target_services, note)
+        VALUES(?,?,?,?,?,?,?)""", (business_id, period, period_label, target_revenue, target_clients, target_services, note))
+        self.conn.commit()
+
+    def get_plan(self, business_id, period):
+        self.cursor.execute("SELECT * FROM plans WHERE business_id=? AND period=?", (business_id, period))
+        return self.cursor.fetchone()
+
+    def add_reminder(self, business_id, title, remind_at, repeat='none'):
+        self.cursor.execute("""
+        INSERT INTO reminders(business_id, title, remind_at, repeat)
+        VALUES(?,?,?,?)""", (business_id, title, remind_at, repeat))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_pending_reminders(self):
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.cursor.execute("""
+        SELECT id, business_id, title, remind_at, repeat
+        FROM reminders WHERE remind_at <= ? AND sent=0""", (now,))
+        return self.cursor.fetchall()
+
+    def mark_reminder_sent(self, reminder_id, remind_at, repeat):
+        if repeat == 'daily':
+            next_dt = (datetime.strptime(remind_at, "%Y-%m-%d %H:%M") + timedelta(days=1)).strftime("%Y-%m-%d %H:%M")
+            self.cursor.execute("UPDATE reminders SET remind_at=?, sent=0 WHERE id=?", (next_dt, reminder_id))
+        elif repeat == 'weekly':
+            next_dt = (datetime.strptime(remind_at, "%Y-%m-%d %H:%M") + timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
+            self.cursor.execute("UPDATE reminders SET remind_at=?, sent=0 WHERE id=?", (next_dt, reminder_id))
+        elif repeat == 'monthly':
+            next_dt = (datetime.strptime(remind_at, "%Y-%m-%d %H:%M") + timedelta(days=30)).strftime("%Y-%m-%d %H:%M")
+            self.cursor.execute("UPDATE reminders SET remind_at=?, sent=0 WHERE id=?", (next_dt, reminder_id))
+        else:
+            self.cursor.execute("UPDATE reminders SET sent=1 WHERE id=?", (reminder_id,))
+        self.conn.commit()
+
+    def save_payment_settings(self, business_id, bank_details, prepayment_required, prepayment_services, receipt_group_id=None):
+        self.cursor.execute("""
+        INSERT OR REPLACE INTO payment_settings
+        (business_id, bank_details, prepayment_required, prepayment_services, receipt_group_id)
+        VALUES(?,?,?,?,?)""", (business_id, bank_details, prepayment_required, prepayment_services, receipt_group_id))
+        self.conn.commit()
+
+    def get_payment_settings(self, business_id):
+        self.cursor.execute("SELECT * FROM payment_settings WHERE business_id=?", (business_id,))
+        return self.cursor.fetchone()
+
+    def add_pass(self, business_id, client_name, client_telegram_id, pass_type, total_visits, expiry_date):
+        purchase_date = datetime.now().strftime("%d.%m.%Y")
+        self.cursor.execute("""
+        INSERT INTO passes(business_id, client_name, client_telegram_id, pass_type,
+                           total_visits, used_visits, purchase_date, expiry_date)
+        VALUES(?,?,?,?,?,0,?,?)""", (business_id, client_name, client_telegram_id, pass_type, total_visits, purchase_date, expiry_date))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_passes(self, business_id, client_telegram_id=None):
+        if client_telegram_id:
+            self.cursor.execute("""
+            SELECT id, client_name, pass_type, total_visits, used_visits, expiry_date
+            FROM passes WHERE business_id=? AND client_telegram_id=? AND status='active'
+            """, (business_id, client_telegram_id))
+        else:
+            self.cursor.execute("""
+            SELECT id, client_name, pass_type, total_visits, used_visits, expiry_date
+            FROM passes WHERE business_id=? AND status='active'
+            """, (business_id,))
+        return self.cursor.fetchall()
+
+    def use_pass(self, pass_id):
+        self.cursor.execute("""
+        UPDATE passes SET used_visits = used_visits + 1,
+        status = CASE WHEN used_visits + 1 >= total_visits THEN 'expired' ELSE 'active' END
+        WHERE id=?""", (pass_id,))
+        self.conn.commit()
+
+    def get_custom_buttons(self, business_id):
+        self.cursor.execute("SELECT id, button_label, action_type, action_data FROM custom_buttons WHERE business_id=?", (business_id,))
+        return self.cursor.fetchall()
+
+    def add_custom_button(self, business_id, label, action_type, action_data):
+        self.cursor.execute("""
+        INSERT INTO custom_buttons(business_id, button_label, action_type, action_data)
+        VALUES(?,?,?,?)""", (business_id, label, action_type, action_data))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def delete_custom_button(self, button_id, business_id):
+        self.cursor.execute("DELETE FROM custom_buttons WHERE id=? AND business_id=?", (button_id, business_id))
+        self.conn.commit()
+
+    def set_service_schedule(self, business_id, service_id, employee_id, work_days, start_time, end_time):
+        self.cursor.execute("""
+        INSERT OR REPLACE INTO service_schedule(business_id, service_id, employee_id, work_days, start_time, end_time)
+        VALUES(?,?,?,?,?,?)""", (business_id, service_id, employee_id, work_days, start_time, end_time))
+        self.conn.commit()
+
+    def get_service_schedule(self, business_id, service_id=None):
+        if service_id:
+            self.cursor.execute("""
+            SELECT ss.id, s.name, e.full_name, ss.work_days, ss.start_time, ss.end_time
+            FROM service_schedule ss
+            JOIN services s ON ss.service_id=s.id
+            JOIN employees e ON ss.employee_id=e.id
+            WHERE ss.business_id=? AND ss.service_id=?""", (business_id, service_id))
+        else:
+            self.cursor.execute("""
+            SELECT ss.id, s.name, e.full_name, ss.work_days, ss.start_time, ss.end_time
+            FROM service_schedule ss
+            JOIN services s ON ss.service_id=s.id
+            JOIN employees e ON ss.employee_id=e.id
+            WHERE ss.business_id=?""", (business_id,))
+        return self.cursor.fetchall()
+
+    def get_daily_report(self, business_id, date):
+        self.cursor.execute("""
+        SELECT COUNT(*) FROM appointments
+        WHERE appointment_date=? AND status='active'
+        """, (date,))
+        bookings = self.cursor.fetchone()[0]
+
+        self.cursor.execute("""
+        SELECT COUNT(*) FROM appointments
+        WHERE appointment_date=? AND status='cancelled'
+        """, (date,))
+        cancels = self.cursor.fetchone()[0]
+
+        return {
+            "date": date,
+            "bookings": bookings,
+            "cancels": cancels,
+            "revenue": 0,
+            "expenses": 0
+        }
+
+    def get_weekly_report(self, business_id):
+        today    = datetime.now()
+        week_ago = (today - timedelta(days=7)).strftime("%Y-%m-%d")
+        today_str = today.strftime("%Y-%m-%d")
+
+        self.cursor.execute("""
+        SELECT COUNT(*) FROM appointments
+        WHERE appointment_date BETWEEN ? AND ? AND status='active'
+        """, (week_ago, today_str))
+        bookings = self.cursor.fetchone()[0]
+
+        self.cursor.execute("""
+        SELECT COUNT(*) FROM appointments
+        WHERE appointment_date BETWEEN ? AND ? AND status='cancelled'
+        """, (week_ago, today_str))
+        cancels = self.cursor.fetchone()[0]
+
+        return {
+            "period": f"{week_ago}–{today_str}",
+            "bookings": bookings,
+            "cancels": cancels,
+            "revenue": 0
+        }
+
+    def create_task(self, business_id, title, description, assigned_to_id,
+                    assigned_to_name, deadline, created_by):
+        self.cursor.execute("""
+        INSERT INTO tasks(business_id, title, description, assigned_to_id,
+                          assigned_to_name, deadline, created_by)
+        VALUES(?,?,?,?,?,?,?)""",
+        (business_id, title, description, assigned_to_id,
+         assigned_to_name, deadline, created_by))
+        self.conn.commit()
+        return self.cursor.lastrowid
+
+    def get_tasks(self, business_id, status=None, assigned_to_id=None):
+        if assigned_to_id:
+            self.cursor.execute("""
+            SELECT * FROM tasks WHERE business_id=? AND assigned_to_id=?
+            ORDER BY deadline, created_at""", (business_id, assigned_to_id))
+        elif status:
+            self.cursor.execute("""
+            SELECT * FROM tasks WHERE business_id=? AND status=?
+            ORDER BY deadline, created_at""", (business_id, status))
+        else:
+            self.cursor.execute("""
+            SELECT * FROM tasks WHERE business_id=?
+            ORDER BY status, deadline""", (business_id,))
+        return self.cursor.fetchall()
+
+    def complete_task(self, task_id, business_id):
+        self.cursor.execute("""
+        UPDATE tasks SET status='done', done_at=CURRENT_TIMESTAMP
+        WHERE id=? AND business_id=?""", (task_id, business_id))
+        self.conn.commit()
+
+    def get_task(self, task_id):
+        self.cursor.execute("SELECT * FROM tasks WHERE id=?", (task_id,))
+        return self.cursor.fetchone()
+
+    def save_pnl(self, business_id, period, revenue, cogs, salary,
+                 rent, marketing, other_expense, note=""):
+        self.cursor.execute("""
+        INSERT OR REPLACE INTO pnl_entries
+        (business_id, period, revenue, cogs, salary, rent, marketing, other_expense, note)
+        VALUES(?,?,?,?,?,?,?,?,?)""",
+        (business_id, period, revenue, cogs, salary, rent, marketing, other_expense, note))
+        self.conn.commit()
+
+    def get_pnl(self, business_id, period):
+        self.cursor.execute("""
+        SELECT * FROM pnl_entries WHERE business_id=? AND period=?
+        """, (business_id, period))
+        return self.cursor.fetchone()
+
+    def get_pnl_history(self, business_id, months=6):
+        self.cursor.execute("""
+        SELECT period, revenue, cogs, salary, rent, marketing, other_expense
+        FROM pnl_entries WHERE business_id=?
+        ORDER BY period DESC LIMIT ?""", (business_id, months))
+        return self.cursor.fetchall()
+
+    def add_quick_cash(self, business_id, amount, direction, label):
+        self.cursor.execute("""
+        INSERT INTO quick_cash(business_id, amount, direction, label)
+        VALUES(?,?,?,?)""", (business_id, amount, direction, label))
+        self.conn.commit()
+
+    def get_quick_cash_summary(self, business_id, days=30):
+        self.cursor.execute("""
+        SELECT direction, SUM(amount) as total, COUNT(*) as cnt
+        FROM quick_cash
+        WHERE business_id=? AND created_at >= datetime('now', ?)
+        GROUP BY direction""", (business_id, f"-{days} days"))
+        return self.cursor.fetchall()
+
+    def get_quick_cash_list(self, business_id, days=7):
+        self.cursor.execute("""
+        SELECT amount, direction, label, created_at
+        FROM quick_cash
+        WHERE business_id=? AND created_at >= datetime('now', ?)
+        ORDER BY created_at DESC""", (business_id, f"-{days} days"))
+        return self.cursor.fetchall()
+
+    def save_work_schedule(self, business_id, work_days, start_time, end_time, lunch_start, lunch_end):
+        self.cursor.execute("""
+        INSERT OR REPLACE INTO work_schedule
+        (business_id, work_days, start_time, end_time, lunch_start, lunch_end)
+        VALUES(?,?,?,?,?,?)""", (business_id, work_days, start_time, end_time, lunch_start, lunch_end))
+        self.conn.commit()
+
+    def get_work_schedule(self, business_id):
+        self.cursor.execute("SELECT * FROM work_schedule WHERE business_id=?", (business_id,))
+        return self.cursor.fetchone()
+
+    def set_employee_status(self, business_id, employee_id, status_type, date_from, date_to, note=""):
+        self.cursor.execute("""
+        INSERT INTO employee_status(business_id, employee_id, status_type, date_from, date_to, note)
+        VALUES(?,?,?,?,?,?)""", (business_id, employee_id, status_type, date_from, date_to, note))
+        self.conn.commit()
+
+    def get_employee_status(self, business_id, employee_id, date):
+        self.cursor.execute("""
+        SELECT status_type, date_from, date_to, note FROM employee_status
+        WHERE business_id=? AND employee_id=?
+        AND date_from <= ? AND date_to >= ?""", (business_id, employee_id, date, date))
+        return self.cursor.fetchone()
+
+    def get_all_employee_statuses(self, business_id):
+        self.cursor.execute("""
+        SELECT e.full_name, es.status_type, es.date_from, es.date_to, es.note
+        FROM employee_status es JOIN employees e ON es.employee_id=e.id
+        WHERE es.business_id=? AND es.date_to >= DATE('now')
+        ORDER BY es.date_from""", (business_id,))
+        return self.cursor.fetchall()
+
+    def clear_employee_status(self, business_id, employee_id):
+        self.cursor.execute("""
+        DELETE FROM employee_status WHERE business_id=? AND employee_id=?
+        AND date_to >= DATE('now')""", (business_id, employee_id))
+        self.conn.commit()
+
+    def get_free_slots(self, business_id, employee_id, date, duration_minutes=60):
+        ws = self.get_work_schedule(business_id)
+        if not ws:
+            start_h, start_m = 9, 0
+            end_h, end_m = 21, 0
+            lunch_start_h, lunch_start_m = 13, 0
+            lunch_end_h, lunch_end_m = 14, 0
+        else:
+            s = ws[3].split(':'); start_h, start_m = int(s[0]), int(s[1])
+            e = ws[4].split(':'); end_h, end_m = int(e[0]), int(e[1])
+            ls = ws[5].split(':'); lunch_start_h, lunch_start_m = int(ls[0]), int(ls[1])
+            le = ws[6].split(':'); lunch_end_h, lunch_end_m = int(le[0]), int(le[1])
+
+        booked = self.get_appointments_by_employee(employee_id, date)
+
+        booked_ranges = []
+        for bt in booked:
+            bh, bm = int(bt.split(':')[0]), int(bt.split(':')[1])
+            booked_ranges.append((bh * 60 + bm, bh * 60 + bm + duration_minutes))
+
+        lunch_start_total = lunch_start_h * 60 + lunch_start_m
+        lunch_end_total = lunch_end_h * 60 + lunch_end_m
+        work_end_total = end_h * 60 + end_m
+
+        slots = []
+        current = start_h * 60 + start_m
+        while current + duration_minutes <= work_end_total:
+            slot_end = current + duration_minutes
+            if current < lunch_end_total and slot_end > lunch_start_total:
+                current = lunch_end_total
+                continue
+            overlap = any(current < be and slot_end > bs for bs, be in booked_ranges)
+            if not overlap:
+                slots.append(f"{current//60:02d}:{current%60:02d}")
+            current += 30 
+        return slots
+
+db = Database(path="/root/bots/business.db")
+class Reg(Enum):
+    NAME = 1
+    PHONE = 2
+    EMAIL = 3
+    LEGAL = 4
+    INDUSTRY = 5
+    OTHER_INDUSTRY = 6
+    TAX = 7
+    BUSINESS_NAME = 8
+    BUSINESS_EMPLOYEES = 9
+
+class ClientState(Enum):
+    WAITING_NAME = 1
+    WAITING_PHONE = 2
+    WAITING_SERVICE = 3
+    WAITING_EMPLOYEE = 4
+    WAITING_DATE = 5
+    WAITING_TIME = 6
+    CONFIRMATION = 7
+
+class AddingState(Enum):
+    WAITING_SERVICE_NAME = 1
+    WAITING_PRODUCT_NAME = 2
+
+class KpiState(Enum):
+    CHOOSE_EMPLOYEE = 1
+    METRIC_NAME = 2
+    TARGET_VALUE = 3
+    PERIOD = 4
+
+class ServiceMgmtState(Enum):
+    CHOOSE_ACTION = 1
+    CHOOSE_SERVICE = 2
+    WAITING_NAME = 3
+    WAITING_PRICE = 4
+    ASSIGN_EMPLOYEE = 5
+    SET_SCHEDULE = 6
+
+class FinanceState(Enum):
+    CHOOSE_ACTION = 1
+    ADD_INCOME_AMOUNT = 2
+    ADD_INCOME_CATEGORY = 3
+    ADD_EXPENSE_AMOUNT = 4
+    ADD_EXPENSE_CATEGORY = 5
+
+class PlanState(Enum):
+    CHOOSE_PERIOD = 1
+    TARGET_REVENUE = 2
+    TARGET_CLIENTS = 3
+    TARGET_SERVICES = 4
+
+class ReminderState(Enum):
+    TITLE = 1
+    DATE = 2
+    TIME = 3
+    REPEAT = 4
+
+class PaymentSettingsState(Enum):
+    BANK_DETAILS = 1
+    PREPAYMENT = 2
+    RECEIPT_GROUP = 3
+
+class CustomButtonState(Enum):
+    LABEL = 1
+    ACTION_TYPE = 2
+    ACTION_DATA = 3
+
+class PassMgmtState(Enum):
+    CLIENT_NAME = 1
+    PASS_TYPE = 2
+    VISITS = 3
+    EXPIRY = 4
+
+class WorkScheduleState(Enum):
+    WORK_DAYS = 1
+    START_TIME = 2
+    END_TIME = 3
+    LUNCH_START = 4
+    LUNCH_END = 5
+
+class EmpStatusState(Enum):
+    CHOOSE_EMPLOYEE = 1
+    STATUS_TYPE = 2
+    DATE_FROM = 3
+    DATE_TO = 4
+    NOTE = 5
+
+class ServiceDurationState(Enum):
+    CHOOSE_SERVICE = 1
+    DURATION = 2
+  
+class ClientState(Enum):
+    WAITING_NAME = 1
+    WAITING_PHONE = 2
+    WAITING_SERVICE = 3
+    WAITING_EMPLOYEE = 4
+    WAITING_DATE = 5
+    WAITING_TIME = 6
+    WAITING_TIME_SELECT = 8
+    CONFIRMATION = 7
+
+class TaskState(Enum):
+    TITLE = 1
+    DESCRIPTION = 2
+    ASSIGN_EMPLOYEE = 3
+    DEADLINE = 4
+
+class PnlState(Enum):
+    REVENUE = 1
+    COGS = 2
+    SALARY = 3
+    RENT = 4
+    MARKETING = 5
+    OTHER = 6
+    NOTE = 7
+
+def main_keyboard(business_id=None):
+    buttons = [
+        ["Сотрудники", "Услуги/Товары"],
+        ["Финансы", "Планирование"],
+        ["Оплата", "Отчёт"],
+        ["Задачи", "P&L"],
+        ["Касса", "Аналитика ZalDena"],
+        ["Аккаунт"],
+        ["Главное меню"],
+    ]
+    if business_id:
+        custom = db.get_custom_buttons(business_id)
+        for cb in custom:
+            buttons.append([cb[1]])
+    return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
+
+async def start_business(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    
+    db.cursor.execute(
+        "SELECT e.id, e.full_name, e.business_id FROM employees e WHERE e.telegram_id=?",
+        (user_id,)
+    )
+    emp = db.cursor.fetchone()
+    
+    if emp:
+        emp_id, emp_name, business_id = emp
+        kb = ReplyKeyboardMarkup([
+            ["Мои задачи", "Мои KPI"],
+            ["Выполнить задачу", "Создать задачу"],
+        ], resize_keyboard=True)
+        
+        tasks = db.get_tasks(business_id, assigned_to_id=emp_id)
+        open_tasks = [t for t in tasks if t[7] == 'open']
+        
+        kpis = db.get_kpis(business_id, employee_id=emp_id)
+        
+        msg = f"Привет, {emp_name}!\n\n"
+        if open_tasks:
+            msg += f"📌 Открытых задач: {len(open_tasks)}\n"
+            for t in open_tasks[:3]:
+                deadline = f" (до {t[6]})" if t[6] else ""
+                msg += f"  • {t[2]}{deadline}\n"
+        else:
+            msg += "Задач нет\n"
+        
+        if kpis:
+            msg += f"\nKPI:\n"
+            for k in kpis[:3]:
+                msg += f"{k[2]}: цель {k[3]} ({k[4]})\n"
+        
+        context.user_data['employee_id'] = emp_id
+        context.user_data['employee_business_id'] = business_id
+        context.user_data['is_employee'] = True
+        
+        await update.message.reply_text(msg, reply_markup=kb)
+        return
+    
+    user = db.get_user(user_id)
+    if user:
+        await update.message.reply_text("Добро пожаловать!", reply_markup=main_keyboard())
+    else:
+        context.user_data["reg"] = Reg.NAME
+        await update.message.reply_text("Введите ФИО:")
+
+async def registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    step = context.user_data.get("reg")
+    if not step:
+        return False
+    text = update.message.text.strip()
+
+    if step == Reg.NAME:
+        if len(text.split()) < 2:
+            await update.message.reply_text("Введите полное ФИО (Имя и Фамилию)\nПример: Иван Петров")
+            return True
+        if not re.match(r'^[а-яА-ЯёЁa-zA-Z\-\s]+$', text):
+            await update.message.reply_text("ФИО должно содержать только буквы")
+            return True
+        context.user_data["name"] = text
+        context.user_data["reg"] = Reg.PHONE
+        await update.message.reply_text("Введите номер телефона:\nПример: +7 900 123-45-67")
+        return True
+
+    elif step == Reg.PHONE:
+        digits = re.sub(r'\D', '', text)
+        if len(digits) < 10 or len(digits) > 15:
+            await update.message.reply_text("Неверный формат телефона")
+            return True
+        context.user_data["phone"] = text
+        context.user_data["reg"] = Reg.EMAIL
+        await update.message.reply_text("📧 Введите email:\nПример: name@example.com")
+        return True
+
+    elif step == Reg.EMAIL:
+        email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+        if not re.match(email_pattern, text):
+            await update.message.reply_text("Неверный формат email")
+            return True
+        context.user_data["email"] = text
+        context.user_data["reg"] = Reg.LEGAL
+        await update.message.reply_text(
+            "1 Выберите ваш юридический статус:\n\n"
+            "2 Индивидуальный предприниматель (ИП)\n"
+            "3 Общество с ограниченной ответственностью (ООО)\n"
+            "4 Самозанятый (НПД)\n"
+            "5 Другое"
+        )
+        return True
+
+    elif step == Reg.LEGAL:
+        legal_map = {
+            "1": "ИП", "2": "ООО", "3": "Самозанятый", "4": "Другое"
+        }
+        context.user_data['legal_status'] = legal_map.get(text, text)
+        context.user_data['reg'] = Reg.INDUSTRY
+
+        industry_keyboard = ReplyKeyboardMarkup([
+            ["Кафе/Ресторан", "Салон красоты"],
+            ["Образование/Тренинги", "Фитнес/Танцы/Спорт"],
+            ["Ремонт/Услуги", "Медицина/Здоровье"],
+            ["Розничная торговля", "Фото/Видео услуги"],
+            ["IT/Консалтинг", "Клининг/Уборка"],
+            ["Другое"]
+        ], resize_keyboard=True)
+
+        await update.message.reply_text(
+            "Выберите сферу вашего бизнеса:",
+            reply_markup=industry_keyboard
+        )
+        return True
+
+    elif step == Reg.INDUSTRY:
+        industry_map = {
+            "Кафе/Ресторан": "cafe_restaurant",
+            "Салон красоты": "beauty_salon",
+            "Образование/Тренинги": "education_training",
+            "Фитнес/Танцы/Спорт": "fitness_sport",
+            "Ремонт/Услуги": "repair_services",
+            "Медицина/Здоровье": "medical_health",
+            "Розничная торговля": "retail_trade",
+            "Фото/Видео услуги": "photo_video",
+            "IT/Консалтинг": "it_consulting",
+            "Клининг/Уборка": "cleaning",
+            "Другое": "other"
+        }
+
+        if text == "Другое":
+            context.user_data['reg'] = Reg.OTHER_INDUSTRY
+            await update.message.reply_text(
+                "Напишите вашу сферу деятельности:",
+                reply_markup=ReplyKeyboardRemove()
+            )
+            return True
+
+        context.user_data['industry'] = industry_map.get(text, text)
+        context.user_data['reg'] = Reg.TAX
+
+        tax_keyboard = ReplyKeyboardMarkup([
+            ["1 УСН 6% (Доходы)", "2 УСН 15% (Доходы-расходы)"],
+            ["3 Патент (ПСН)", "4 НПД (Самозанятость)"],
+            ["5 ОСНО", "6 Не знаю/Другое"]
+        ], resize_keyboard=True)
+
+        await update.message.reply_text(
+            "Выберите систему налогообложения:",
+            reply_markup=tax_keyboard
+        )
+        return True
+
+    elif step == Reg.OTHER_INDUSTRY:
+        context.user_data['industry'] = f"other:{text}"
+        context.user_data['reg'] = Reg.TAX
+
+        tax_keyboard = ReplyKeyboardMarkup([
+            ["1 УСН 6%", "2 УСН 15%"],
+            ["3 Патент", "4 НПД"],
+            ["5 ОСНО", "6 Другое"]
+        ], resize_keyboard=True)
+
+        await update.message.reply_text(
+            "Выберите систему налогообложения:",
+            reply_markup=tax_keyboard
+        )
+        return True
+
+    elif step == Reg.TAX:
+        tax_map = {
+            "1": "УСН 6%", "1 УСН 6%": "УСН 6%",
+            "2": "УСН 15%", "2 УСН 15%": "УСН 15%",
+            "3": "Патент (ПСН)", "3 Патент": "Патент (ПСН)",
+            "4": "НПД", "4 НПД": "НПД",
+            "5": "ОСНО", "5 ОСНО": "ОСНО",
+            "6": "Другое", "6 Другое": "Другое"
+        }
+        context.user_data['tax_system'] = tax_map.get(text, text)
+
+        context.user_data['reg'] = Reg.BUSINESS_NAME
+        await update.message.reply_text(
+            "Введите название вашего бизнеса:",
+            reply_markup=ReplyKeyboardRemove()
+        )
+        return True
+
+    elif step == Reg.BUSINESS_NAME:
+        context.user_data['business_name'] = text
+        context.user_data['reg'] = Reg.BUSINESS_EMPLOYEES
+        await update.message.reply_text(
+            "Сколько сотрудников работает в вашем бизнесе?\n"
+            "(Введите число, включая вас)"
+        )
+        return True
+
+    elif step == Reg.BUSINESS_EMPLOYEES:
+        try:
+            employees_count = int(text)
+            if employees_count < 1:
+                await update.message.reply_text("Введите число больше 0")
+                return True
+        except ValueError:
+            await update.message.reply_text("Введите число (например: 3)")
+            return True
+
+        user_id = update.effective_user.id
+
+        business_id = db.add_business(
+            owner_id=user_id,
+            name=context.user_data.get('business_name', 'Бизнес'),
+            legal_status=context.user_data.get('legal_status', 'Не указан'),
+            tax_system=context.user_data.get('tax_system', 'Не указана'),
+            employees_count=employees_count,
+            industry=context.user_data.get('industry', 'Не выбрана')
+        )
+
+        db.add_user(
+            user_id, business_id, "owner",
+            context.user_data["name"],
+            context.user_data["phone"],
+            context.user_data["email"]
+        )
+
+        industry_display = {
+            "cafe_restaurant": "☕ Кафе/Ресторан",
+            "beauty_salon": "💇 Салон красоты",
+            "education_training": "📚 Образование/Тренинги",
+            "fitness_sport": "💪 Фитнес/Танцы/Спорт",
+            "repair_services": "🔧 Ремонт/Услуги",
+            "medical_health": "🏥 Медицина/Здоровье",
+            "retail_trade": "🛒 Розничная торговля",
+            "photo_video": "📸 Фото/Видео",
+            "it_consulting": "💻 IT/Консалтинг",
+            "cleaning": "🧹 Клининг/Уборка",
+        }.get(context.user_data.get('industry', ''), context.user_data.get('industry', 'Не выбрана'))
+
+        await update.message.reply_text(
+            f"Регистрация бизнеса завершена!\n\n"
+            f"Владелец: {context.user_data['name']}\n"
+            f"Телефон: {context.user_data['phone']}\n"
+            f"Email: {context.user_data['email']}\n"
+            f"Статус: {context.user_data.get('legal_status', 'Не указан')}\n"
+            f"Сфера: {industry_display}\n"
+            f"Налоги: {context.user_data.get('tax_system', 'Не указана')}\n"
+            f"Сотрудников: {employees_count}\n\n"
+            f"Теперь вы можете добавлять услуги и сотрудников!",
+            reply_markup=main_keyboard()
+        )
+        context.user_data.clear()
+        return True
+
+    return False
+
+async def business_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await registration(update, context):
+        return
+
+    text = update.message.text
+    user_id = update.effective_user.id
+    
+    if context.user_data.get('is_employee'):
+        emp_id = context.user_data['employee_id']
+        business_id = context.user_data['employee_business_id']
+        
+        if text == "Мои задачи":
+            tasks = db.get_tasks(business_id, assigned_to_id=emp_id)
+            msg = format_tasks_list(tasks) or "Задач нет."
+            await update.message.reply_text(msg, parse_mode="Markdown")
+            return
+        
+        elif text == "Мои KPI":
+            kpis = db.get_kpis(business_id, employee_id=emp_id)
+            if not kpis:
+                await update.message.reply_text("KPI не назначены.")
+                return
+            msg = "*Ваши KPI:*\n\n"
+            for k in kpis:
+                msg += f"• {k[2]}: цель {k[3]} ({k[4]})\n"
+            await update.message.reply_text(msg, parse_mode="Markdown")
+            return
+        
+        elif text == "Создать задачу":
+            emps = db.get_employees(business_id)
+            other_emps = [e for e in emps if e[0] != emp_id]
+            if not other_emps:
+                await update.message.reply_text("Нет других сотрудников.")
+                return
+            context.user_data['emp_task_state'] = 'choose_assignee'
+            kb = ReplyKeyboardMarkup([[e[1]] for e in other_emps] + [["🔙 Назад"]], resize_keyboard=True)
+            await update.message.reply_text("Кому назначить задачу?", reply_markup=kb)
+            return
+
+        elif context.user_data.get('emp_task_state') == 'choose_assignee':
+            emps = db.get_employees(business_id)
+            matched = [(e[0], e[1]) for e in emps if e[1] == text]
+            if not matched:
+                await update.message.reply_text("Выберите из списка")
+                return
+            context.user_data['emp_task_assignee_id'] = matched[0][0]
+            context.user_data['emp_task_assignee_name'] = matched[0][1]
+            context.user_data['emp_task_state'] = 'enter_title'
+            await update.message.reply_text("Название задачи:", reply_markup=ReplyKeyboardRemove())
+            return
+
+        elif context.user_data.get('emp_task_state') == 'enter_title':
+            context.user_data['emp_task_title'] = text
+            context.user_data['emp_task_state'] = None
+            assignee_id = context.user_data['emp_task_assignee_id']
+            assignee_name = context.user_data['emp_task_assignee_name']
+            task_id = db.create_task(
+                business_id, text, "", assignee_id, assignee_name, "", emp_id
+            )
+            db.cursor.execute("SELECT telegram_id FROM employees WHERE id=?", (assignee_id,))
+            row = db.cursor.fetchone()
+            if row and row[0]:
+                try:
+                    await context.bot.send_message(
+                        row[0],
+                        f"📌 *Новая задача от {emp_name}*\n\n*{text}*\n\nКогда выполните: `done_{task_id}`",
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    pass
+                kb = ReplyKeyboardMarkup([
+                    ["Мои задачи", "Мои KPI"],
+                    ["Выполнить задачу", "Создать задачу"],
+                ], resize_keyboard=True)
+                await update.message.reply_text(
+                    f"Задача создана для {assignee_name}!",
+                    reply_markup=kb
+                )
+                return
+
+        elif text == "Выполнить задачу" or text.startswith("done_"):
+            if text == "Выполнить задачу":
+                tasks = db.get_tasks(business_id, assigned_to_id=emp_id)
+                open_tasks = [t for t in tasks if t[7] == 'open']
+                if not open_tasks:
+                    await update.message.reply_text("Нет открытых задач.")
+                    return
+                msg = "Напишите `done_ID` для выполненной задачи:\n\n"
+                for t in open_tasks:
+                    msg += f"#{t[0]} {t[2]}\n"
+                await update.message.reply_text(msg, parse_mode="Markdown")
+                return
+            else:
+                try:
+                    task_id = int(text.replace("done_", ""))
+                    db.complete_task(task_id, business_id)
+                    await update.message.reply_text(f"Задача #{task_id} выполнена!")
+                except ValueError:
+                    await update.message.reply_text("Формат: done_ID")
+                return
+        return  
+    
+    user = db.get_user(user_id)
+    if not user:
+        await update.message.reply_text("Используйте /start для регистрации")
+        return
+
+    role, business_id = user
+
+    if context.user_data.get('kpi_state') and await handle_kpi_flow(update, context, business_id): return
+    if context.user_data.get('svc_state') and await handle_services_flow(update, context, business_id): return
+    if context.user_data.get('fin_state') and await handle_finance_flow(update, context, business_id): return
+    if context.user_data.get('plan_state') and await handle_plan_flow(update, context, business_id): return
+    if context.user_data.get('rem_state') and await handle_reminder_flow(update, context, business_id): return
+    if context.user_data.get('pay_state') and await handle_payment_flow(update, context, business_id): return
+    if context.user_data.get('cust_state') and await handle_custom_button_flow(update, context, business_id): return
+    if context.user_data.get('ws_state') and await handle_work_schedule_flow(update, context, business_id): return
+    if context.user_data.get('empst_state') and await handle_emp_status_flow(update, context, business_id): return
+    if context.user_data.get('dur_state') and await handle_duration_flow(update, context, business_id): return
+    if context.user_data.get('task_state') and await handle_task_flow(update, context, business_id): return
+    if context.user_data.get('pnl_state') and await handle_pnl_flow(update, context, business_id): return
+
+    if context.user_data.get('adding_service'):
+        context.user_data['svc_name'] = text
+        context.user_data['adding_service'] = False
+        context.user_data['svc_state'] = ServiceMgmtState.WAITING_PRICE
+        context.user_data['svc_mode'] = 'service'
+        await update.message.reply_text("Введите цену:")
+        return
+    if context.user_data.get('adding_employee'):
+        try:
+            parts = [p.strip() for p in text.split(",")]
+            if len(parts) >= 2:
+                db.add_employee(business_id, parts[0], parts[1],
+                                int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None)
+                await update.message.reply_text(f"✅ Сотрудник {parts[0]} добавлен!", reply_markup=main_keyboard(business_id))
+                context.user_data.pop('adding_employee')
+            else:
+                await update.message.reply_text("❌ Формат: ФИО, должность")
+        except Exception as e:
+            await update.message.reply_text(f"❌ Ошибка: {e}")
+        return
+
+    if text == "Главное меню":
+        await update.message.reply_text("Главное меню:", reply_markup=main_keyboard(business_id))
+
+    elif text == "Сотрудники":
+        await handle_employees_menu(update, context, business_id)
+
+    elif text == "Добавить сотрудника":
+        context.user_data['adding_employee'] = True
+        await update.message.reply_text("ФИО, должность, telegram_id (необязательно):\nПример: Иванов Иван, Мастер, 123456789")
+
+    elif text == "Назначить KPI":
+        emps = db.get_employees(business_id)
+        if not emps:
+            await update.message.reply_text("Сначала добавьте сотрудников")
+            return
+        kb = ReplyKeyboardMarkup([[e[1]] for e in emps] + [["🔙 Главное меню"]], resize_keyboard=True)
+        context.user_data['kpi_state'] = KpiState.CHOOSE_EMPLOYEE
+        await update.message.reply_text("Выберите сотрудника для KPI:", reply_markup=kb)
+
+    elif text == "Оплаты по месяцам":
+        msg = await zd_analytics.payments_by_month()
+        await update.message.reply_text(msg, parse_mode="HTML")
+    elif text == "Отчёт по KPI":
+        rows = db.get_kpi_report(business_id)
+        if not rows:
+            await update.message.reply_text("Фактические данные ещё не внесены. Используйте «📝 Внести факт KPI»")
+            return
+        msg = f"*KPI за {datetime.now().strftime('%d.%m.%Y')}*\n\n"
+        for emp, metric, target, actual, note in rows:
+            pct = int(actual / target * 100) if target > 0 else 0
+            icon = "✅" if pct >= 100 else ("⚠️" if pct >= 70 else "❌")
+            msg += f"{icon} *{emp}* — {metric}\n   Факт: {actual:.0f} / План: {target:.0f} ({pct}%)\n"
+            if note:
+                msg += f"   Заметка: {note}\n"
+            msg += "\n"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+    elif text == "Удалить сотрудника":
+        db.cursor.execute("SELECT id, full_name, position FROM employees WHERE business_id=?", (business_id,))
+        emps = db.cursor.fetchall()
+        if not emps:
+            await update.message.reply_text("Нет сотрудников.")
+            return
+        msg = "Введите <code>del_emp_ID</code> для удаления:\n\n"
+        for e in emps:
+            msg += f"ID {e[0]}: {e[1]} — {e[2]}\n"
+        await update.message.reply_text(msg, parse_mode="HTML")
+        return
+
+    elif text.startswith("del_emp_"):
+        try:
+            eid = int(text.replace("del_emp_", ""))
+            db.cursor.execute("DELETE FROM employees WHERE id=? AND business_id=?", (eid, business_id))
+            db.conn.commit()
+            await update.message.reply_text("Сотрудник удалён!")
+        except (ValueError, Exception) as e:
+            await update.message.reply_text(f"Ошибка: {e}")
+        return
+
+    elif context.user_data.get("emp_id") and text == "Создать задачу":
+        db.cursor.execute("SELECT id, full_name FROM employees WHERE business_id=? AND id!=?", (business_id, emp_id))
+        other_emps = db.cursor.fetchall()
+        if not other_emps:
+            await update.message.reply_text("Нет других сотрудников.")
+            return
+        context.user_data['emp_task_state'] = 'choose_assignee'
+        context.user_data['emp_task_other'] = {e[1]: e[0] for e in other_emps}
+        kb = ReplyKeyboardMarkup([[e[1]] for e in other_emps] + [["🔙 Назад"]], resize_keyboard=True)
+        await update.message.reply_text("Кому назначить задачу?", reply_markup=kb)
+        return
+
+    elif context.user_data.get("emp_id") and context.user_data.get('emp_task_state') == 'choose_assignee':
+        if text == "🔙 Назад":
+            context.user_data.pop('emp_task_state', None)
+            kb = ReplyKeyboardMarkup([["Мои задачи", "Мои KPI"], ["Выполнить задачу", "Создать задачу"]], resize_keyboard=True)
+            await update.message.reply_text("Меню сотрудника:", reply_markup=kb)
+            return
+        other = context.user_data.get('emp_task_other', {})
+        if text not in other:
+            await update.message.reply_text("Выберите из списка.")
+            return
+        context.user_data['emp_task_assignee_id'] = other[text]
+        context.user_data['emp_task_assignee_name'] = text
+        context.user_data['emp_task_state'] = 'enter_title'
+        from telegram import ReplyKeyboardRemove
+        await update.message.reply_text("Введите название задачи:", reply_markup=ReplyKeyboardRemove())
+        return
+
+    elif context.user_data.get("emp_id") and context.user_data.get('emp_task_state') == 'enter_title':
+        context.user_data['emp_task_state'] = None
+        assignee_id = context.user_data.pop('emp_task_assignee_id', None)
+        assignee_name = context.user_data.pop('emp_task_assignee_name', '')
+        if not assignee_id:
+            await update.message.reply_text("Ошибка. Начните заново.")
+            return
+        db.cursor.execute(
+            "INSERT INTO tasks (business_id, title, description, assigned_to, assigned_name, status, created_by) VALUES (?,?,?,?,?,?,?)",
+            (business_id, text, "", assignee_id, assignee_name, "pending", context.user_data.get("emp_id"))
+        )
+        db.conn.commit()
+        task_id = db.cursor.lastrowid
+        db.cursor.execute("SELECT telegram_id FROM employees WHERE id=?", (assignee_id,))
+        row = db.cursor.fetchone()
+        db.cursor.execute("SELECT full_name FROM employees WHERE id=?", (emp_id,))
+        creator = db.cursor.fetchone()
+        creator_name = creator[0] if creator else "коллега"
+        if row and row[0]:
+            try:
+                await context.bot.send_message(
+                    row[0],
+                    f"<b>Новая задача от {creator_name}</b>\n\n<b>{text}</b>\n\nКогда выполните, напишите: done_{task_id}",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+        kb = ReplyKeyboardMarkup([["Мои задачи", "Мои KPI"], ["Выполнить задачу", "Создать задачу"]], resize_keyboard=True)
+        await update.message.reply_text(f"Задача создана для {assignee_name}!", reply_markup=kb)
+        return
+    elif text == "Внести факт KPI":
+        kpis = db.get_kpis(business_id)
+        if not kpis:
+            await update.message.reply_text("Нет KPI. Назначьте сначала через «Назначить KPI»")
+            return
+        msg = "Отправьте данные в формате:\n`kpi_ID значение заметка`\n\nДоступные KPI:\n"
+        for k in kpis:
+            msg += f"ID {k[0]}: {k[1]} — {k[2]} (цель: {k[3]})\n"
+        msg += "\nПример: `kpi_1 15 Отличный день`"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text.startswith("kpi_"):
+        parts = text.split()
+        try:
+            kpi_id = int(parts[0].replace("kpi_", ""))
+            actual = float(parts[1])
+            note = " ".join(parts[2:]) if len(parts) > 2 else ""
+            db.cursor.execute("SELECT employee_id FROM kpis WHERE id=?", (kpi_id,))
+            row = db.cursor.fetchone()
+            if row:
+                db.log_kpi(business_id, row[0], kpi_id, actual, note)
+                await update.message.reply_text("Факт записан!")
+            else:
+                await update.message.reply_text("KPI не найден")
+        except (ValueError, IndexError):
+            await update.message.reply_text("Формат: kpi_ID значение заметка")
+
+    elif text == "Список сотрудников":
+        db.cursor.execute("SELECT full_name, position FROM employees WHERE business_id=?", (business_id,))
+        emps = db.cursor.fetchall()
+        if not emps:
+            await update.message.reply_text("Нет сотрудников")
+            return
+        msg = "*Сотрудники:*\n\n"
+        for e in emps:
+            kpis = db.get_kpis(business_id)
+            emp_kpis = [k for k in kpis if k[1] == e[0]]
+            msg += f"• {e[0]} — {e[1]}\n"
+            for k in emp_kpis:
+                msg += f"  {k[2]}: цель {k[3]} ({k[4]})\n"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "Услуги/Товары":
+        await handle_services_menu(update, context, business_id)
+
+    elif text == "Добавить услугу":
+        context.user_data['svc_state'] = ServiceMgmtState.WAITING_NAME
+        context.user_data['svc_mode'] = 'service'
+        await update.message.reply_text("Название услуги:", reply_markup=ReplyKeyboardRemove())
+
+    elif text == "Добавить товар":
+        context.user_data['svc_state'] = ServiceMgmtState.WAITING_NAME
+        context.user_data['svc_mode'] = 'product'
+        await update.message.reply_text("Название товара:", reply_markup=ReplyKeyboardRemove())
+
+    elif text == "Все услуги":
+        services = db.get_services(business_id)
+        if not services:
+            await update.message.reply_text("Нет услуг")
+            return
+        msg = "*Услуги:*\n\n"
+        sched = db.get_service_schedule(business_id)
+        sched_map = {s[0]: s for s in sched}
+        for s in services:
+            msg += f"• {s[1]} — {s[2]:.0f} руб\n"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "Все товары":
+        msg = await zd_analytics.products_list()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Удалить услугу":
+        services = db.get_services(business_id)
+        if not services:
+            await update.message.reply_text("Нет услуг")
+            return
+        msg = "Отправьте ID услуги для удаления:\n\n"
+        for s in services:
+            msg += f"ID {s[0]}: {s[1]} — {s[2]:.0f} руб\n"
+        msg += "\nПример: `del_service_3`"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text.startswith("del_service_"):
+        try:
+            sid = int(text.replace("del_service_", ""))
+            db.cursor.execute("DELETE FROM services WHERE id=? AND business_id=?", (sid, business_id))
+            db.conn.commit()
+            await update.message.reply_text("Услуга удалена!")
+        except ValueError:
+            await update.message.reply_text("Формат: del_service_ID")
+
+    elif text == "💲 Изменить цену":
+        services = db.get_services(business_id)
+        msg = "Отправьте команду:\n`price_ID новая_цена`\n\nУслуги:\n"
+        for s in services:
+            msg += f"ID {s[0]}: {s[1]} — {s[2]:.0f} руб\n"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text.startswith("price_"):
+        parts = text.split()
+        try:
+            sid = int(parts[0].replace("price_", ""))
+            new_price = float(parts[1])
+            db.cursor.execute("UPDATE services SET price=? WHERE id=? AND business_id=?", (new_price, sid, business_id))
+            db.conn.commit()
+            await update.message.reply_text(f"Цена обновлена: {new_price:.0f} руб")
+        except (ValueError, IndexError):
+            await update.message.reply_text("Формат: price_ID новая_цена")
+
+    elif text == "Назначить сотрудника":
+        services = db.get_services(business_id)
+        if not services:
+            await update.message.reply_text("Нет услуг")
+            return
+        context.user_data['svc_state'] = ServiceMgmtState.ASSIGN_EMPLOYEE
+        context.user_data['assign_step'] = 'service'
+        kb = ReplyKeyboardMarkup([[f"{s[1]} — {s[2]:.0f}р"] for s in services] + [["🔙 Главное меню"]], resize_keyboard=True)
+        await update.message.reply_text("Выберите услугу:", reply_markup=kb)
+
+    elif text == "Расписание":
+        services = db.get_services(business_id)
+        if not services:
+            await update.message.reply_text("Нет услуг")
+            return
+        context.user_data['svc_state'] = ServiceMgmtState.SET_SCHEDULE
+        context.user_data['sched_step'] = 'service'
+        kb = ReplyKeyboardMarkup([[f"{s[1]} — {s[2]:.0f}р"] for s in services] + [["🔙 Главное меню"]], resize_keyboard=True)
+        await update.message.reply_text("Для какой услуги настроить расписание?", reply_markup=kb)
+
+    elif text == "Финансы":
+        await handle_finance_menu(update, context, business_id)
+
+    elif text == "Добавить доход":
+        context.user_data['fin_state'] = FinanceState.ADD_INCOME_AMOUNT
+        await update.message.reply_text("Сумма дохода (руб):", reply_markup=ReplyKeyboardRemove())
+
+    elif text == "Добавить расход":
+        context.user_data['fin_state'] = FinanceState.ADD_EXPENSE_AMOUNT
+        await update.message.reply_text("Сумма расхода (руб):", reply_markup=ReplyKeyboardRemove())
+
+    elif text == "Отчёт за день":
+        await send_finance_report(update, context, business_id, 1)
+    elif text == "Отчёт за неделю":
+        await send_finance_report(update, context, business_id, 7)
+    elif text == "Отчёт за месяц":
+        await send_finance_report(update, context, business_id, 30)
+    elif text == "Сезонность (6 мес)":
+        await send_seasonal_report(update, context, business_id)
+    elif text == "Топ услуг":
+        await send_top_services(update, context, business_id)
+    elif text == "Аналитика отмен":
+        await send_cancellation_analytics(update, context, business_id)
+
+    elif text == "Сегменты клиентов":
+        msg = await zd_analytics.client_segments()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Воронка":
+        db.cursor.execute("SELECT COUNT(DISTINCT client_telegram_id) FROM appointments WHERE business_id=?", (business_id,))
+        total = db.cursor.fetchone()[0]
+        db.cursor.execute("SELECT COUNT(DISTINCT client_telegram_id) FROM appointments WHERE business_id=? AND status='active'", (business_id,))
+        completed = db.cursor.fetchone()[0]
+        db.cursor.execute("SELECT COUNT(DISTINCT client_telegram_id) FROM appointments WHERE business_id=? AND status='cancelled'", (business_id,))
+        cancelled = db.cursor.fetchone()[0]
+        repeat = db.cursor.execute("SELECT COUNT(*) FROM (SELECT client_telegram_id FROM appointments WHERE business_id=? AND status='active' GROUP BY client_telegram_id HAVING COUNT(*)>1)", (business_id,)).fetchone()[0]
+        msg = (
+            f"*Воронка клиентов*\n\n"
+            f"Всего обратилось: {total}\n"
+            f"Завершили запись: {completed}\n"
+            f"Отменили: {cancelled}\n"
+            f"Вернулись снова: {repeat}\n\n"
+            f"Конверсия: {int(completed/total*100) if total>0 else 0}%\n"
+            f"Удержание: {int(repeat/completed*100) if completed>0 else 0}%"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "Планирование":
+        await handle_planning_menu(update, context, business_id)
+
+    elif text == "Поставить план":
+        context.user_data['plan_state'] = PlanState.CHOOSE_PERIOD
+        kb = ReplyKeyboardMarkup([["На этот месяц", "На эту неделю"]], resize_keyboard=True)
+        await update.message.reply_text("На какой период ставим план?", reply_markup=kb)
+
+    elif text == "Выполнение плана":
+        plan = db.get_plan(business_id, datetime.now().strftime("%Y-%m"))
+        if not plan:
+            await update.message.reply_text("План на этот месяц не установлен. Используйте «📅 Поставить план»")
+            return
+        weekly = db.get_weekly_report(business_id)
+        pct_rev = int(weekly['revenue'] / plan[4] * 100) if plan[4] > 0 else 0
+        pct_cli = int(weekly['bookings'] / plan[5] * 100) if plan[5] > 0 else 0
+        bar = lambda p: "█" * (p//10) + "░" * (10 - p//10)
+        msg = (
+            f"*Выполнение плана*\n\n"
+            f"Выручка: {weekly['revenue']:.0f} / {plan[4]:.0f} руб\n"
+            f"`{bar(pct_rev)}` {pct_rev}%\n\n"
+            f"Клиентов: {weekly['bookings']} / {plan[5]}\n"
+            f"`{bar(pct_cli)}` {pct_cli}%"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "Добавить напоминание":
+        context.user_data['rem_state'] = ReminderState.TITLE
+        await update.message.reply_text("Название напоминания:", reply_markup=ReplyKeyboardRemove())
+
+    elif text == "Мои напоминания":
+        db.cursor.execute("SELECT title, remind_at, repeat FROM reminders WHERE business_id=? AND sent=0 ORDER BY remind_at", (business_id,))
+        rows = db.cursor.fetchall()
+        if not rows:
+            await update.message.reply_text("Нет активных напоминаний")
+            return
+        msg = "*Напоминания:*\n\n"
+        for title, dt, repeat in rows:
+            msg += f"• {title}\n  📅 {dt}  🔁 {repeat}\n"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "Напоминания о налогах":
+        tax_reminders = [
+            ("Аванс по УСН (Q1)", "2026-04-28 10:00"),
+            ("Аванс по УСН (Q2)", "2026-07-28 10:00"),
+            ("Аванс по УСН (Q3)", "2026-10-28 10:00"),
+            ("Декларация УСН", "2027-03-31 10:00"),
+        ]
+        for title, dt in tax_reminders:
+            db.add_reminder(business_id, title, dt, 'none')
+        await update.message.reply_text("Добавлены стандартные напоминания о налогах (УСН)!\n\nПроверьте в «📋 Мои напоминания»")
+
+    elif text == "Оплата":
+        await handle_payment_settings_menu(update, context, business_id)
+
+    elif text == "Настроить реквизиты":
+        context.user_data['pay_state'] = PaymentSettingsState.BANK_DETAILS
+        await update.message.reply_text(
+            "Введите банковские реквизиты для клиентов:\n\nПример:\nСбербанк\nКарта: 4276 1234 5678 9000\nПолучатель: Иванова Мария Ивановна",
+            reply_markup=ReplyKeyboardRemove()
+        )
+
+    elif text == "Мои реквизиты":
+        ps = db.get_payment_settings(business_id)
+        if not ps:
+            await update.message.reply_text("Реквизиты не настроены. Нажмите «⚙️ Настроить реквизиты»")
+        else:
+            await update.message.reply_text(f"💳 *Реквизиты:*\n\n{ps[2]}\n\nПредоплата: {'Да' if ps[3] else 'Нет'}", parse_mode="Markdown")
+
+    elif text == "Отчёт":
+        await report_command(update, context)
+
+    elif text == "Аккаунт":
+        db.cursor.execute("""
+        SELECT u.full_name, u.phone, u.email, b.name, b.legal_status, b.tax_system, b.employees_count
+        FROM users u JOIN businesses b ON u.business_id=b.id WHERE u.telegram_id=?""", (user_id,))
+        row = db.cursor.fetchone()
+        if row:
+            await update.message.reply_text(
+                f"*Аккаунт*\n\n{row[0]}\n📞 {row[1]}\n📧 {row[2]}\n\n"
+                f"*{row[3]}*\n⚖️ {row[4]}\n💰 {row[5]}\n👥 {row[6]} сотр.",
+                parse_mode="Markdown"
+            )
+
+    elif text == "Расширить бота":
+        await handle_custom_menu(update, context, business_id)
+
+    elif text == "Добавить кнопку":
+        context.user_data['cust_state'] = CustomButtonState.LABEL
+        await update.message.reply_text("Введите текст кнопки:", reply_markup=ReplyKeyboardRemove())
+
+    elif text == "Мои кнопки":
+        buttons = db.get_custom_buttons(business_id)
+        if not buttons:
+            await update.message.reply_text("Нет пользовательских кнопок")
+            return
+        msg = "Ваши кнопки:\n"
+        for b in buttons:
+            msg += f"ID {b[0]}: «{b[1]}» → {b[2]}\n"
+        msg += "\nУдалить: `del_btn_ID`"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text.startswith("del_btn_"):
+        try:
+            bid = int(text.replace("del_btn_", ""))
+            db.delete_custom_button(bid, business_id)
+            await update.message.reply_text("Кнопка удалена!", reply_markup=main_keyboard(business_id))
+        except ValueError:
+            await update.message.reply_text("Формат: del_btn_ID")
+    elif text == "Расписание работы":
+        ws = db.get_work_schedule(business_id)
+        if ws:
+            current = (f"Текущее расписание:\n📅 {ws[2]}\n🕐 {ws[3]}–{ws[4]}\n🍽 Обед: {ws[5]}–{ws[6]}\n\n")
+        else:
+            current = "Расписание ещё не настроено.\n\n"
+        context.user_data['ws_state'] = WorkScheduleState.WORK_DAYS
+        kb = ReplyKeyboardMarkup([["Пн-Пт", "Пн-Сб", "Пн-Вс"]], resize_keyboard=True)
+        await update.message.reply_text(
+            current + "Введите рабочие дни или выберите:",
+            reply_markup=kb
+        )
+
+    elif text == "Длительность процедур":
+        services = db.get_services(business_id)
+        if not services:
+            await update.message.reply_text("Нет услуг")
+            return
+        context.user_data['dur_state'] = ServiceDurationState.CHOOSE_SERVICE
+        msg = "Выберите услугу для установки длительности:\n\n"
+        for s in services:
+            db.cursor.execute("SELECT duration_minutes FROM services WHERE id=?", (s[0],))
+            dur = db.cursor.fetchone()
+            dur_str = f"{dur[0]} мин" if dur and dur[0] else "не указана"
+            msg += f"• {s[1]} — {dur_str}\n"
+        kb = ReplyKeyboardMarkup([[f"{s[1]} — {s[2]:.0f}р"] for s in services] + [["🔙 Главное меню"]], resize_keyboard=True)
+        await update.message.reply_text(msg, reply_markup=kb)
+
+    elif text == "👤 Статус сотрудника":
+        emps = db.get_employees(business_id)
+        if not emps:
+            await update.message.reply_text("Нет сотрудников")
+            return
+        statuses = db.get_all_employee_statuses(business_id)
+        msg = "*Текущие статусы:*\n\n"
+        if statuses:
+            for name, stype, dfrom, dto, note in statuses:
+                msg += f"• {name}: {stype} ({dfrom}–{dto})\n"
+        else:
+            msg += "Все сотрудники работают \n"
+        msg += "\nВыберите сотрудника для изменения:"
+        context.user_data['empst_state'] = EmpStatusState.CHOOSE_EMPLOYEE
+        kb = ReplyKeyboardMarkup([[e[1]] for e in emps] + [["🔙 Главное меню"]], resize_keyboard=True)
+        await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
+    
+    elif text == "Аналитика ZalDena":
+        kb = ReplyKeyboardMarkup([
+            ["Выручка (расчёт)", "Загрузка зала"],
+            ["Конверсия заявок", "Топ клиентов"],
+            ["Топ кнопок",       "По дням"],
+            ["Пиковые часы",     "Оплаты по месяцам"],
+            ["Мероприятия",      "Заявки"],
+            ["Пути клиентов",    "Полный отчёт"],
+            ["Главное меню"]
+        ], resize_keyboard=True)
+        await update.message.reply_text("📈 Аналитика студии:", reply_markup=kb)
+
+    elif text == "Выручка (расчёт)":
+        msg = await zd_analytics.revenue_full_summary(days=30)
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Загрузка зала":
+        msg = await zd_analytics.occupancy_report(days=7)
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Конверсия заявок":
+        msg = await zd_analytics.cancellation_rate(days=30)
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Сегменты клиентов":
+        msg = await zd_analytics.client_segments()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Воронка":
+        msg = await zd_analytics.funnel()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Пользователи":
+        msg = await zd_analytics.total_users()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Топ кнопок":
+        msg = await zd_analytics.top_buttons(30)
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "По дням":
+        msg = await zd_analytics.buttons_by_day(14)
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Пиковые часы":
+        msg = await zd_analytics.peak_hours()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Дни недели":
+        msg = await zd_analytics.weekday_activity()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Возвращаемость":
+        msg = await zd_analytics.returning_users()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Топ клиентов":
+        msg = await zd_analytics.top_users(30)
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Оплаты":
+        msg = await zd_analytics.payments_by_month()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Мероприятия":
+        msg = await zd_analytics.events_stats()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Заявки":
+        msg = await zd_analytics.requests_stats()
+        await update.message.reply_text(msg, parse_mode="HTML")
+
+    elif text == "Полный отчёт":
+        await update.message.reply_text("Формирую полный отчёт...")
+        parts = await zd_analytics.full_report()
+        for part in parts:
+            if part:
+                await update.message.reply_text(part, parse_mode="HTML")
+    elif text == "Задачи":
+        await handle_tasks_menu(update, context, business_id)
+
+    elif text == "Создать задачу":
+        context.user_data['task_state'] = TaskState.TITLE
+        await update.message.reply_text("Название задачи:", reply_markup=ReplyKeyboardRemove())
+
+    elif text in ("Все задачи", "Открытые", "Выполненные"):
+        status_map = {"Все задачи": None, "Открытые": "open", "Выполненные": "done"}
+        tasks = db.get_tasks(business_id, status=status_map[text])
+        msg = format_tasks_list(tasks)
+        await update.message.reply_text(msg or "Задач нет.", parse_mode="Markdown")
+
+    elif text.startswith("done_"):
+        try:
+            task_id = int(text.replace("done_", ""))
+            task = db.get_task(task_id)
+            if task and task[1] == business_id:
+                db.complete_task(task_id, business_id)
+                try:
+                    await context.bot.send_message(
+                        task[8],
+                        f"Задача #{task_id} выполнена!\n\n*{task[2]}*\nИсполнитель: {task[5]}",
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    pass
+                await update.message.reply_text(f"Задача #{task_id} отмечена выполненной!")
+            else:
+                await update.message.reply_text("Задача не найдена.")
+        except ValueError:
+            await update.message.reply_text("Формат: done_ID")
+
+    elif text == "P&L":
+        await handle_pnl_menu(update, context, business_id)
+
+    elif text == "Ввести данные за месяц":
+        context.user_data['pnl_state'] = PnlState.REVENUE
+        context.user_data['pnl_period'] = datetime.now().strftime("%Y-%m")
+        await update.message.reply_text(
+            "Вводим данные за текущий месяц.\nМожно вводить числа без пробелов.\n\n"
+            "Выручка (доходы от услуг/продаж, руб):",
+            reply_markup=ReplyKeyboardRemove()
+        )
+
+    elif text == "Текущий P&L":
+        period = datetime.now().strftime("%Y-%m")
+        row = db.get_pnl(business_id, period)
+        if not row:
+            await update.message.reply_text(
+                "P&L за этот месяц ещё не введён.\nИспользуйте «Ввести данные за месяц»"
+            )
+        else:
+            r, c, s, re, m, o, gross, net, margin = calc_pnl_from_row(row)
+            def fmt(x): return f"{x:,.0f}".replace(",", " ")
+            icon = "🟢" if net > 0 else "🔴"
+            await update.message.reply_text(
+                f"💹 *P&L — {period}*\n\n"
+                f"📥 Выручка: {fmt(r)} руб\n"
+                f"📤 Расходы всего: {fmt(c+s+re+m+o)} руб\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"{icon} Чистая прибыль: {fmt(net)} руб ({margin:.1f}%)",
+                parse_mode="Markdown"
+            )
+
+    elif text == "История P&L":
+        history = db.get_pnl_history(business_id, months=6)
+        if not history:
+            await update.message.reply_text("История P&L пуста.")
+            return
+        msg = "📉 *P&L за 6 месяцев:*\n\n"
+        for row in history:
+            r = row[1]; expenses = row[2]+row[3]+row[4]+row[5]+row[6]
+            net = r - expenses
+            margin = (net / r * 100) if r > 0 else 0
+            icon = "🟢" if net > 0 else "🔴"
+            bar_len = min(10, max(0, int(net / max(r, 1) * 10)))
+            bar = "█" * bar_len
+            msg += f"`{row[0]}` {icon} {bar} {net:,.0f} руб ({margin:.1f}%)\n"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    elif text == "Анализ":
+        history = db.get_pnl_history(business_id, months=3)
+        if len(history) < 2:
+            await update.message.reply_text("Нужно минимум 2 месяца данных для анализа.")
+            return
+        msgs = ["💡 *Аналитика по P&L:*\n"]
+        nets = []
+        for row in history:
+            r = row[1]; exp = row[2]+row[3]+row[4]+row[5]+row[6]
+            nets.append(r - exp)
+        if nets[0] > nets[-1]:
+            msgs.append("📈 Прибыль растёт — позитивная динамика.")
+        elif nets[0] < nets[-1]:
+            msgs.append("📉 Прибыль снижается — стоит пересмотреть расходы.")
+        last = history[0]
+        costs = {"Себестоимость": last[2], "Зарплата": last[3],
+                 "Аренда": last[4], "Маркетинг": last[5], "Прочее": last[6]}
+        biggest = max(costs, key=costs.get)
+        biggest_val = costs[biggest]
+        r = last[1]
+        pct = biggest_val / r * 100 if r > 0 else 0
+        msgs.append(f"💸 Крупнейшая статья: {biggest} ({pct:.1f}% от выручки)")
+        if pct > 40:
+            msgs.append(f"⚠️ {biggest} превышает 40% выручки — высокий риск.")
+        fixed = last[4] + last[3]
+        var   = last[2] + last[5] + last[6]
+        if r > 0:
+            be = fixed / (1 - var / r)
+            msgs.append(f"📍 Точка безубыточности: {be:,.0f} руб/мес")
+            if r < be:
+                msgs.append("🔴 Выручка ниже точки безубыточности!")
+            else:
+                msgs.append(f"🟢 Запас прочности: {r - be:,.0f} руб")
+        await update.message.reply_text("\n".join(msgs), parse_mode="Markdown")
+
+    elif text == "🔍 Пути клиентов":
+        await update.message.reply_text("⏳ Анализирую пути клиентов...")
+        msg = await zd_analytics.client_lifecycle()
+        await update.message.reply_text(msg, parse_mode="HTML")
+        return
+    elif text == "💵 Касса":
+        await show_quick_cash_summary(update, business_id)
+
+    else:
+        parsed = parse_quick_cash(text)
+        if parsed:
+            amount, direction, label = parsed
+            db.add_quick_cash(business_id, amount, direction, label)
+            sign = "📥" if direction == "income" else "📤"
+            await update.message.reply_text(
+                f"{sign} Записано: {'+'if direction=='income' else '−'}{amount:,.0f} руб — {label}",
+                parse_mode="Markdown"
+            )
+            return
+        buttons = db.get_custom_buttons(business_id)
+        for b in buttons:
+            if text == b[1]:
+                if b[2] == 'note':
+                    await update.message.reply_text(f"📝 {b[3]}\n\nВведите заметку:")
+                elif b[2] == 'reminder':
+                    context.user_data['rem_state'] = ReminderState.TITLE
+                    await update.message.reply_text("Название напоминания:", reply_markup=ReplyKeyboardRemove())
+                elif b[2] == 'report':
+                    await report_command(update, context)
+                return
+        await update.message.reply_text("Используйте кнопки меню", reply_markup=main_keyboard(business_id))
+
+async def handle_employees_menu(update, context, business_id):
+    kb = ReplyKeyboardMarkup([
+        ["Добавить сотрудника", "Список сотрудников"],
+        ["Назначить KPI", "Отчёт по KPI"],
+        ["Внести факт KPI"],
+        ["Статус сотрудника", "Удалить сотрудника"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text("👥 Управление сотрудниками:", reply_markup=kb)
+
+async def handle_kpi_flow(update, context, business_id):
+    state = context.user_data.get('kpi_state')
+    text = update.message.text
+
+    if state == KpiState.CHOOSE_EMPLOYEE:
+        emps = db.get_employees(business_id)
+        for e in emps:
+            if text == e[1]:
+                context.user_data['kpi_emp_id'] = e[0]
+                context.user_data['kpi_state'] = KpiState.METRIC_NAME
+                await update.message.reply_text("Введите название метрики:\nПример: Клиентов принято, Продаж за день")
+                return True
+        await update.message.reply_text("Выберите из списка")
+        return True
+
+    elif state == KpiState.METRIC_NAME:
+        context.user_data['kpi_metric'] = text
+        context.user_data['kpi_state'] = KpiState.TARGET_VALUE
+        await update.message.reply_text("Введите целевое значение (число):")
+        return True
+
+    elif state == KpiState.TARGET_VALUE:
+        try:
+            context.user_data['kpi_target'] = float(text)
+            context.user_data['kpi_state'] = KpiState.PERIOD
+            kb = ReplyKeyboardMarkup([["daily", "weekly", "monthly"]], resize_keyboard=True)
+            await update.message.reply_text("Период:", reply_markup=kb)
+        except ValueError:
+            await update.message.reply_text("Введите число")
+        return True
+
+    elif state == KpiState.PERIOD:
+        db.add_kpi(business_id, context.user_data['kpi_emp_id'],
+                   context.user_data['kpi_metric'], context.user_data['kpi_target'], text)
+        await update.message.reply_text(
+            f"KPI добавлен!\n\n"
+            f"Метрика: {context.user_data['kpi_metric']}\n"
+            f"Цель: {context.user_data['kpi_target']}\n"
+            f"Период: {text}",
+            reply_markup=main_keyboard(business_id)
+        )
+        context.user_data.pop('kpi_state', None)
+        return True
+    return False
+
+async def handle_services_menu(update, context, business_id):
+    kb = ReplyKeyboardMarkup([
+        ["Добавить услугу", "Добавить товар"],
+        ["Все услуги", "Все товары"],
+        ["Удалить услугу", "Удалить товар"],
+        ["Назначить сотрудника", "Расписание"],
+        ["Длительность процедур", "Расписание работы"],
+        ["Изменить цену"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text("📋 Услуги и товары:", reply_markup=kb)
+
+async def handle_services_flow(update, context, business_id):
+    state = context.user_data.get('svc_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == ServiceMgmtState.WAITING_NAME:
+        context.user_data['svc_name'] = text
+        context.user_data['svc_state'] = ServiceMgmtState.WAITING_PRICE
+        await update.message.reply_text("Введите цену:")
+        return True
+
+    elif state == ServiceMgmtState.WAITING_PRICE:
+        try:
+            price = float(text)
+            mode = context.user_data.get('svc_mode')
+            name = context.user_data['svc_name']
+            if mode == 'service':
+                db.cursor.execute("INSERT INTO services(business_id, name, price) VALUES(?,?,?)", (business_id, name, price))
+            else:
+                db.cursor.execute("INSERT INTO products(business_id, name, price) VALUES(?,?,?)", (business_id, name, price))
+            db.conn.commit()
+            await update.message.reply_text(f"'{name}' добавлено!", reply_markup=main_keyboard(business_id))
+            context.user_data.pop('svc_state', None)
+        except ValueError:
+            await update.message.reply_text("Введите число")
+        return True
+
+    elif state == ServiceMgmtState.ASSIGN_EMPLOYEE:
+        step = context.user_data.get('assign_step', 'service')
+        if step == 'service':
+            services = db.get_services(business_id)
+            for s in services:
+                if text.startswith(s[1]):
+                    context.user_data['assign_service_id'] = s[0]
+                    context.user_data['assign_step'] = 'employee'
+                    emps = db.get_employees(business_id)
+                    if not emps:
+                        await update.message.reply_text("Нет сотрудников. Добавьте сначала.")
+                        context.user_data.pop('svc_state', None)
+                        return True
+                    kb = ReplyKeyboardMarkup([[e[1]] for e in emps] + [["🔙 Назад"]], resize_keyboard=True)
+                    await update.message.reply_text("Выберите сотрудника:", reply_markup=kb)
+                    return True
+        elif step == 'employee':
+            emps = db.get_employees(business_id)
+            for e in emps:
+                if text == e[1]:
+                    svc_id = context.user_data['assign_service_id']
+                    db.cursor.execute("UPDATE services SET employee_id=? WHERE id=?", (e[0], svc_id)) if 'employee_id' in [c[1] for c in db.cursor.execute("PRAGMA table_info(services)").fetchall()] else None
+                    db.set_service_schedule(business_id, svc_id, e[0], "Пн-Вс", "09:00", "21:00")
+                    await update.message.reply_text(f"Сотрудник {e[1]} назначен на услугу!", reply_markup=main_keyboard(business_id))
+                    context.user_data.pop('svc_state', None)
+                    return True
+
+    elif state == ServiceMgmtState.SET_SCHEDULE:
+        step = context.user_data.get('sched_step', 'service')
+        if step == 'service':
+            services = db.get_services(business_id)
+            for s in services:
+                if text.startswith(s[1]):
+                    context.user_data['sched_service_id'] = s[0]
+                    context.user_data['sched_step'] = 'days'
+                    await update.message.reply_text(
+                        "Введите рабочие дни:\nПример: Пн,Вт,Ср,Чт,Пт  или  Пн-Пт  или  Пн-Вс",
+                        reply_markup=ReplyKeyboardRemove()
+                    )
+                    return True
+        elif step == 'days':
+            context.user_data['sched_days'] = text
+            context.user_data['sched_step'] = 'time'
+            await update.message.reply_text("Введите часы работы:\nПример: 10:00-20:00")
+            return True
+        elif step == 'time':
+            parts = text.split('-')
+            if len(parts) == 2:
+                emps = db.get_employees(business_id)
+                emp_id = emps[0][0] if emps else 0
+                db.set_service_schedule(business_id, context.user_data['sched_service_id'],
+                                        emp_id, context.user_data['sched_days'],
+                                        parts[0].strip(), parts[1].strip())
+                await update.message.reply_text("Расписание сохранено!", reply_markup=main_keyboard(business_id))
+                context.user_data.pop('svc_state', None)
+            else:
+                await update.message.reply_text("Формат: 10:00-20:00")
+            return True
+
+    return False
+
+async def handle_finance_menu(update, context, business_id):
+    kb = ReplyKeyboardMarkup([
+        ["Добавить доход", "Добавить расход"],
+        ["Отчёт за день", "Отчёт за неделю"],
+        ["Отчёт за месяц", "Сезонность (6 мес)"],
+        ["Топ услуг", "Аналитика отмен"],
+        ["Оплаты по месяцам"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text("💰 Финансы и аналитика:", reply_markup=kb)
+
+async def handle_finance_flow(update, context, business_id):
+    state = context.user_data.get('fin_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == FinanceState.ADD_INCOME_AMOUNT:
+        try:
+            context.user_data['fin_amount'] = float(text)
+            context.user_data['fin_state'] = FinanceState.ADD_INCOME_CATEGORY
+            kb = ReplyKeyboardMarkup([
+                ["Услуга", "Абонемент"],
+                ["Товар", "Другое"]
+            ], resize_keyboard=True)
+            await update.message.reply_text("Категория дохода:", reply_markup=kb)
+        except ValueError:
+            await update.message.reply_text("Введите сумму числом")
+        return True
+
+    elif state == FinanceState.ADD_INCOME_CATEGORY:
+        db.add_transaction(business_id, 'income', context.user_data['fin_amount'], text)
+        await update.message.reply_text(
+            f"Доход {context.user_data['fin_amount']:.0f} руб ({text}) записан!",
+            reply_markup=main_keyboard(business_id)
+        )
+        context.user_data.pop('fin_state', None)
+        return True
+
+    elif state == FinanceState.ADD_EXPENSE_AMOUNT:
+        try:
+            context.user_data['fin_amount'] = float(text)
+            context.user_data['fin_state'] = FinanceState.ADD_EXPENSE_CATEGORY
+            kb = ReplyKeyboardMarkup([
+                ["Аренда", "Зарплата"],
+                ["Закупка товара", "Расходные материалы"],
+                ["Реклама", "Налоги"],
+                ["Другое"]
+            ], resize_keyboard=True)
+            await update.message.reply_text("Категория расхода:", reply_markup=kb)
+        except ValueError:
+            await update.message.reply_text("Введите сумму числом")
+        return True
+
+    elif state == FinanceState.ADD_EXPENSE_CATEGORY:
+        db.add_transaction(business_id, 'expense', context.user_data['fin_amount'], text)
+        await update.message.reply_text(
+            f"Расход {context.user_data['fin_amount']:.0f} руб ({text}) записан!",
+            reply_markup=main_keyboard(business_id)
+        )
+        context.user_data.pop('fin_state', None)
+        return True
+
+    return False
+
+async def send_finance_report(update, context, business_id, period_days=1):
+    today = datetime.now()
+    start = (today - timedelta(days=period_days-1)).strftime("%Y-%m-%d")
+    end = today.strftime("%Y-%m-%d")
+
+    summary = db.get_finance_summary(business_id, start, end)
+    income = sum(r[2] for r in summary if r[0]=='income')
+    expenses = sum(r[2] for r in summary if r[0]=='expense')
+
+    label = {1: "день", 7: "неделю", 30: "месяц"}.get(period_days, f"{period_days} дней")
+    msg = f"*Финансовый отчёт за {label}*\n\n"
+    msg += f"Доходы: {income:.0f} руб\n"
+    msg += f"Расходы: {expenses:.0f} руб\n"
+    msg += f"Прибыль: {income - expenses:.0f} руб\n\n"
+
+    if summary:
+        msg += "*По категориям:*\n"
+        for row in summary:
+            icon = "📥" if row[0] == 'income' else "📤"
+            msg += f"{icon} {row[1]}: {row[2]:.0f} руб ({row[3]} шт)\n"
+
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def send_seasonal_report(update, context, business_id):
+    data = db.get_revenue_by_period(business_id, months=6)
+    msg = "*Динамика за 6 месяцев*\n\n"
+    for month, rev, exp in data:
+        bar_len = int(rev / max(r for _, r, _ in data) * 10) if any(r > 0 for _, r, _ in data) else 0
+        bar = "█" * bar_len + "░" * (10 - bar_len)
+        msg += f"`{month}` {bar} {rev:.0f}р\n"
+    msg += "\n_Выявите сезонные спады для планирования акций_"
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def send_top_services(update, context, business_id):
+    today = datetime.now()
+    start = (today - timedelta(days=30)).strftime("%d.%m.%Y")
+    end = today.strftime("%d.%m.%Y")
+    top = db.get_top_services(business_id, start, end)
+    if not top:
+        await update.message.reply_text("Нет данных за последние 30 дней")
+        return
+    msg = "*Топ услуг (30 дней)*\n\n"
+    for i, (name, cnt, rev) in enumerate(top, 1):
+        msg += f"{i}. {name} — {cnt} записей, {rev:.0f} руб\n"
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def send_cancellation_analytics(update, context, business_id):
+    today = datetime.now()
+    start = (today - timedelta(days=30)).strftime("%d.%m.%Y")
+    end = today.strftime("%d.%m.%Y")
+    stats = db.get_cancellation_stats(business_id, start, end)
+    if not stats:
+        await update.message.reply_text("Отмен за последние 30 дней не зафиксировано ✅")
+        return
+    msg = "*Аналитика отмен (30 дней)*\n\n"
+    for client, count in stats:
+        msg += f"• {client}: {count} отмен\n"
+    msg += "\n_Клиенты с частыми отменами — кандидаты для предоплаты_"
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def handle_planning_menu(update, context, business_id):
+    kb = ReplyKeyboardMarkup([
+        ["Поставить план", "Выполнение плана"],
+        ["Добавить напоминание", "Мои напоминания"],
+        ["Напоминания о налогах"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text("Планирование:", reply_markup=kb)
+
+async def handle_plan_flow(update, context, business_id):
+    state = context.user_data.get('plan_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == PlanState.CHOOSE_PERIOD:
+        context.user_data['plan_period_label'] = text
+        context.user_data['plan_period'] = datetime.now().strftime("%Y-%m") if "месяц" in text.lower() else datetime.now().strftime("%Y-W%V")
+        context.user_data['plan_state'] = PlanState.TARGET_REVENUE
+        await update.message.reply_text("Целевая выручка (руб):", reply_markup=ReplyKeyboardRemove())
+        return True
+
+    elif state == PlanState.TARGET_REVENUE:
+        try:
+            context.user_data['plan_revenue'] = float(text)
+            context.user_data['plan_state'] = PlanState.TARGET_CLIENTS
+            await update.message.reply_text("Целевое количество клиентов:")
+        except ValueError:
+            await update.message.reply_text("Введите число")
+        return True
+
+    elif state == PlanState.TARGET_CLIENTS:
+        try:
+            context.user_data['plan_clients'] = int(text)
+            context.user_data['plan_state'] = PlanState.TARGET_SERVICES
+            await update.message.reply_text("Целевое количество оказанных услуг:")
+        except ValueError:
+            await update.message.reply_text("Введите число")
+        return True
+
+    elif state == PlanState.TARGET_SERVICES:
+        try:
+            db.set_plan(business_id,
+                        context.user_data['plan_period'],
+                        context.user_data['plan_period_label'],
+                        context.user_data['plan_revenue'],
+                        context.user_data['plan_clients'],
+                        int(text))
+            await update.message.reply_text("План сохранён!", reply_markup=main_keyboard(business_id))
+            context.user_data.pop('plan_state', None)
+        except ValueError:
+            await update.message.reply_text("Введите число")
+        return True
+
+    return False
+
+async def handle_reminder_flow(update, context, business_id):
+    state = context.user_data.get('rem_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == ReminderState.TITLE:
+        context.user_data['rem_title'] = text
+        context.user_data['rem_state'] = ReminderState.DATE
+        await update.message.reply_text("Дата напоминания (ДД.ММ.ГГГГ):", reply_markup=ReplyKeyboardRemove())
+        return True
+
+    elif state == ReminderState.DATE:
+        try:
+            datetime.strptime(text, "%d.%m.%Y")
+            context.user_data['rem_date'] = text
+            context.user_data['rem_state'] = ReminderState.TIME
+            await update.message.reply_text("Время (ЧЧ:ММ):")
+        except ValueError:
+            await update.message.reply_text("Формат: ДД.ММ.ГГГГ")
+        return True
+
+    elif state == ReminderState.TIME:
+        try:
+            datetime.strptime(text, "%H:%M")
+            context.user_data['rem_time'] = text
+            context.user_data['rem_state'] = ReminderState.REPEAT
+            kb = ReplyKeyboardMarkup([["none", "daily", "weekly", "monthly"]], resize_keyboard=True)
+            await update.message.reply_text("Повтор:", reply_markup=kb)
+        except ValueError:
+            await update.message.reply_text("Формат: ЧЧ:ММ")
+        return True
+
+    elif state == ReminderState.REPEAT:
+        d = context.user_data['rem_date']
+        t = context.user_data['rem_time']
+        dt_str = datetime.strptime(f"{d} {t}", "%d.%m.%Y %H:%M").strftime("%Y-%m-%d %H:%M")
+        db.add_reminder(business_id, context.user_data['rem_title'], dt_str, text)
+        await update.message.reply_text(
+            f"Напоминание создано!\n\n"
+            f"{context.user_data['rem_title']}\n"
+            f"{d} в {t}\n"
+            f"Повтор: {text}",
+            reply_markup=main_keyboard(business_id)
+        )
+        context.user_data.pop('rem_state', None)
+        return True
+
+    return False
+
+async def handle_payment_settings_menu(update, context, business_id):
+    ps = db.get_payment_settings(business_id)
+    status = "Настроено" if ps else "Не настроено"
+    kb = ReplyKeyboardMarkup([
+        ["Настроить реквизиты", "Мои реквизиты"],
+        ["Требовать предоплату", "Группа для чеков"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text(f"Оплата ({status}):", reply_markup=kb)
+
+async def handle_payment_flow(update, context, business_id):
+    state = context.user_data.get('pay_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == PaymentSettingsState.BANK_DETAILS:
+        context.user_data['pay_details'] = text
+        context.user_data['pay_state'] = PaymentSettingsState.PREPAYMENT
+        kb = ReplyKeyboardMarkup([["Да, всегда", "Нет", "Только для некоторых услуг"]], resize_keyboard=True)
+        await update.message.reply_text("Требовать предоплату?", reply_markup=kb)
+        return True
+
+    elif state == PaymentSettingsState.PREPAYMENT:
+        req = 1 if text.startswith("Да") else 0
+        context.user_data['pay_prepayment'] = req
+        context.user_data['pay_state'] = PaymentSettingsState.RECEIPT_GROUP
+        await update.message.reply_text(
+            "Введите ID группы/чата для получения чеков\n"
+            "(или отправьте 0 чтобы пропустить).\n\n"
+            "Как узнать ID: добавьте @userinfobot в группу и напишите /start",
+            reply_markup=ReplyKeyboardRemove()
+        )
+        return True
+
+    elif state == PaymentSettingsState.RECEIPT_GROUP:
+        try:
+            group_id = int(text)
+        except ValueError:
+            group_id = 0
+        db.save_payment_settings(
+            business_id,
+            context.user_data['pay_details'],
+            context.user_data['pay_prepayment'],
+            "",
+            group_id if group_id != 0 else None
+        )
+        await update.message.reply_text("✅ Настройки оплаты сохранены!", reply_markup=main_keyboard(business_id))
+        context.user_data.pop('pay_state', None)
+        return True
+
+    return False
+
+async def handle_custom_menu(update, context, business_id):
+    kb = ReplyKeyboardMarkup([
+        ["Добавить кнопку", "Удалить кнопку"],
+        ["Мои кнопки"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text(
+        "*Расширение бота*\n\n"
+        "Здесь вы можете добавить свои кнопки.\n"
+        "Доступные действия: *заметка*, *напоминание*, *отчёт*",
+        parse_mode="Markdown",
+        reply_markup=kb
+    )
+
+async def handle_custom_button_flow(update, context, business_id):
+    state = context.user_data.get('cust_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == CustomButtonState.LABEL:
+        context.user_data['cust_label'] = text
+        context.user_data['cust_state'] = CustomButtonState.ACTION_TYPE
+        kb = ReplyKeyboardMarkup([["note", "reminder", "report"]], resize_keyboard=True)
+        await update.message.reply_text(
+            "Тип действия:\n"
+            "• note — откроет поле для ввода заметки\n"
+            "• reminder — откроет создание напоминания\n"
+            "• report — покажет дневной отчёт",
+            reply_markup=kb
+        )
+        return True
+
+    elif state == CustomButtonState.ACTION_TYPE:
+        context.user_data['cust_type'] = text
+        context.user_data['cust_state'] = CustomButtonState.ACTION_DATA
+        await update.message.reply_text(
+            "Введите подсказку или описание для этой кнопки:",
+            reply_markup=ReplyKeyboardRemove()
+        )
+        return True
+
+    elif state == CustomButtonState.ACTION_DATA:
+        db.add_custom_button(business_id, context.user_data['cust_label'],
+                             context.user_data['cust_type'], text)
+        await update.message.reply_text(
+            f"Кнопка «{context.user_data['cust_label']}» добавлена!",
+            reply_markup=main_keyboard(business_id)
+        )
+        context.user_data.pop('cust_state', None)
+        return True
+
+    return False
+
+async def check_reminders(context):
+    reminders = db.get_pending_reminders()
+    for r in reminders:
+        rid, business_id, title, remind_at, repeat = r
+        db.cursor.execute("SELECT owner_id FROM businesses WHERE id=?", (business_id,))
+        row = db.cursor.fetchone()
+        if row:
+            try:
+                await context.bot.send_message(row[0], f"⏰ *Напоминание*\n\n{title}", parse_mode="Markdown")
+                db.mark_reminder_sent(rid, remind_at, repeat)
+            except Exception:
+                pass
+
+async def menu_command(update, context):
+    user = db.get_user(update.effective_user.id)
+    if user:
+        _, business_id = user
+        await update.message.reply_text("Главное меню:", reply_markup=main_keyboard(business_id))
+
+async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = db.get_user(update.effective_user.id)
+    if not user:
+        return
+    _, business_id = user
+    today = datetime.now().strftime("%d.%m.%Y")
+    daily = db.get_daily_report(business_id, today)
+    weekly = db.get_weekly_report(business_id)
+    plan = db.get_plan(business_id, datetime.now().strftime("%Y-%m"))
+
+    today_rev_rows = await zd_analytics._q("""
+        SELECT r.date FROM requests r
+        WHERE r.status IN ('approved','completed')
+          AND substr(r.date,7,4)||'-'||substr(r.date,4,2)||'-'||substr(r.date,1,2) = DATE('now','localtime')
+    """)
+    today_revenue = 0
+    for row in today_rev_rows:
+        try:
+            date_part, time_part = row["date"].split(" ")
+            price, _ = get_slot_price(date_part, time_part)
+            today_revenue += price
+        except Exception:
+            pass
+    practice_today = await zd_analytics._q("""
+        SELECT COUNT(*) as cnt FROM payments
+        WHERE category='practice' AND DATE(timestamp) = DATE('now', 'localtime')
+    """)
+    today_revenue += (practice_today[0]["cnt"] if practice_today else 0) * 300
+
+    week_rev_rows = await zd_analytics._q("""
+        SELECT r.date FROM requests r
+        WHERE r.status IN ('approved','completed')
+          AND substr(r.date,7,4)||'-'||substr(r.date,4,2)||'-'||substr(r.date,1,2) >= DATE('now','-7 days','localtime')
+    """)
+    week_revenue = 0
+    for row in week_rev_rows:
+        try:
+            date_part, time_part = row["date"].split(" ")
+            price, _ = get_slot_price(date_part, time_part)
+            week_revenue += price
+        except Exception:
+            pass
+    practice_week = await zd_analytics._q("""
+        SELECT COUNT(*) as cnt FROM payments
+        WHERE category='practice'
+          AND datetime(timestamp) >= datetime('now', '-7 days', 'localtime')
+    """)
+    week_revenue += (practice_week[0]["cnt"] if practice_week else 0) * 300
+
+    msg = (
+        f"*Сводный отчёт*\n\n"
+        f"*Сегодня ({today})*\n"
+        f"• Записей одобрено: {daily['bookings']}\n"
+        f"• Отклонено: {daily['cancels']}\n"
+        f"• Расчётная выручка: {today_revenue:,} руб\n\n"
+        f"*За 7 дней*\n"
+        f"• Записей: {weekly['bookings']}\n"
+        f"• Отклонено: {weekly['cancels']}\n"
+        f"• Расчётная выручка: {week_revenue:,} руб\n"
+    )
+    if plan:
+        pct = round(week_revenue / plan[4] * 100) if plan[4] > 0 else 0
+        bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+        msg += f"\n*Выполнение плана (месяц)*\n"
+        msg += f"Выручка: {week_revenue:,} / {plan[4]:,.0f} руб\n`{bar}` {pct}%\n"
+
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def handle_work_schedule_flow(update, context, business_id):
+    state = context.user_data.get('ws_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == WorkScheduleState.WORK_DAYS:
+        context.user_data['ws_days'] = text
+        context.user_data['ws_state'] = WorkScheduleState.START_TIME
+        await update.message.reply_text(
+            "Время начала работы (ЧЧ:ММ):\nПример: 09:00",
+            reply_markup=ReplyKeyboardRemove()
+        )
+        return True
+
+    elif state == WorkScheduleState.START_TIME:
+        try:
+            datetime.strptime(text, "%H:%M")
+            context.user_data['ws_start'] = text
+            context.user_data['ws_state'] = WorkScheduleState.END_TIME
+            await update.message.reply_text("Время конца работы (ЧЧ:ММ):\nПример: 21:00")
+        except ValueError:
+            await update.message.reply_text("Формат: ЧЧ:ММ")
+        return True
+
+    elif state == WorkScheduleState.END_TIME:
+        try:
+            datetime.strptime(text, "%H:%M")
+            context.user_data['ws_end'] = text
+            context.user_data['ws_state'] = WorkScheduleState.LUNCH_START
+            await update.message.reply_text("Начало обеда (ЧЧ:ММ):\nПример: 13:00\n\nЕсли обеда нет — отправьте нет")
+        except ValueError:
+            await update.message.reply_text("Формат: ЧЧ:ММ")
+        return True
+
+    elif state == WorkScheduleState.LUNCH_START:
+        if text.lower() == 'нет':
+            context.user_data['ws_lunch_start'] = '00:00'
+            context.user_data['ws_lunch_end'] = '00:00'
+            db.save_work_schedule(business_id,
+                context.user_data['ws_days'], context.user_data['ws_start'],
+                context.user_data['ws_end'], '00:00', '00:00')
+            await update.message.reply_text("Расписание сохранено без обеда!", reply_markup=main_keyboard(business_id))
+            context.user_data.pop('ws_state', None)
+        else:
+            try:
+                datetime.strptime(text, "%H:%M")
+                context.user_data['ws_lunch_start'] = text
+                context.user_data['ws_state'] = WorkScheduleState.LUNCH_END
+                await update.message.reply_text("Конец обеда (ЧЧ:ММ):\nПример: 14:00")
+            except ValueError:
+                await update.message.reply_text("Формат: ЧЧ:ММ  или  нет")
+        return True
+
+    elif state == WorkScheduleState.LUNCH_END:
+        try:
+            datetime.strptime(text, "%H:%M")
+            db.save_work_schedule(business_id,
+                context.user_data['ws_days'], context.user_data['ws_start'],
+                context.user_data['ws_end'], context.user_data['ws_lunch_start'], text)
+            ws = db.get_work_schedule(business_id)
+            await update.message.reply_text(
+                f"Расписание сохранено!\n\n"
+                f"Дни: {ws[2]}\n"
+                f"Работа: {ws[3]} – {ws[4]}\n"
+                f"Обед: {ws[5]} – {ws[6]}\n\n"
+                f"Это расписание будет использоваться при записи клиентов.",
+                reply_markup=main_keyboard(business_id)
+            )
+            context.user_data.pop('ws_state', None)
+        except ValueError:
+            await update.message.reply_text("Формат: ЧЧ:ММ")
+        return True
+
+    return False
+
+async def handle_emp_status_flow(update, context, business_id):
+    state = context.user_data.get('empst_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == EmpStatusState.CHOOSE_EMPLOYEE:
+        emps = db.get_employees(business_id)
+        for e in emps:
+            if text == e[1]:
+                context.user_data['empst_emp_id'] = e[0]
+                context.user_data['empst_emp_name'] = e[1]
+                context.user_data['empst_state'] = EmpStatusState.STATUS_TYPE
+                kb = ReplyKeyboardMarkup([
+                    ["Отпуск", "Больничный"],
+                    ["Выходной", "Вернулся"]
+                ], resize_keyboard=True)
+                await update.message.reply_text("Тип статуса:", reply_markup=kb)
+                return True
+        await update.message.reply_text("Выберите из списка")
+        return True
+
+    elif state == EmpStatusState.STATUS_TYPE:
+        if text == "Вернулся":
+            db.clear_employee_status(business_id, context.user_data['empst_emp_id'])
+            await update.message.reply_text(
+                f"{context.user_data['empst_emp_name']} снова доступен!",
+                reply_markup=main_keyboard(business_id)
+            )
+            context.user_data.pop('empst_state', None)
+            return True
+        context.user_data['empst_type'] = text
+        context.user_data['empst_state'] = EmpStatusState.DATE_FROM
+        await update.message.reply_text("Дата начала (ДД.ММ.ГГГГ):", reply_markup=ReplyKeyboardRemove())
+        return True
+
+    elif state == EmpStatusState.DATE_FROM:
+        try:
+            datetime.strptime(text, "%d.%m.%Y")
+            context.user_data['empst_from'] = text
+            context.user_data['empst_state'] = EmpStatusState.DATE_TO
+            await update.message.reply_text("Дата окончания (ДД.ММ.ГГГГ):")
+        except ValueError:
+            await update.message.reply_text("Формат: ДД.ММ.ГГГГ")
+        return True
+
+    elif state == EmpStatusState.DATE_TO:
+        try:
+            datetime.strptime(text, "%d.%m.%Y")
+            context.user_data['empst_to'] = text
+            context.user_data['empst_state'] = EmpStatusState.NOTE
+            await update.message.reply_text("Заметка (или отправьте нет):")
+        except ValueError:
+            await update.message.reply_text("Формат: ДД.ММ.ГГГГ")
+        return True
+
+    elif state == EmpStatusState.NOTE:
+        note = "" if text.lower() == 'нет' else text
+        d_from = datetime.strptime(context.user_data['empst_from'], "%d.%m.%Y").strftime("%Y-%m-%d")
+        d_to = datetime.strptime(context.user_data['empst_to'], "%d.%m.%Y").strftime("%Y-%m-%d")
+        db.set_employee_status(business_id, context.user_data['empst_emp_id'],
+                               context.user_data['empst_type'], d_from, d_to, note)
+        await update.message.reply_text(
+            f"Статус установлен!\n\n"
+            f"{context.user_data['empst_emp_name']}\n"
+            f"{context.user_data['empst_type']}\n"
+            f"{context.user_data['empst_from']} – {context.user_data['empst_to']}\n"
+            f"{('📝 ' + note) if note else ''}",
+            reply_markup=main_keyboard(business_id)
+        )
+        context.user_data.pop('empst_state', None)
+        return True
+
+    return False
+
+async def handle_duration_flow(update, context, business_id):
+    state = context.user_data.get('dur_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == ServiceDurationState.CHOOSE_SERVICE:
+        services = db.get_services(business_id)
+        for s in services:
+            if text.startswith(s[1]):
+                context.user_data['dur_service_id'] = s[0]
+                context.user_data['dur_service_name'] = s[1]
+                context.user_data['dur_state'] = ServiceDurationState.DURATION
+                kb = ReplyKeyboardMarkup([
+                    ["30", "45", "60"],
+                    ["90", "120", "180"]
+                ], resize_keyboard=True)
+                await update.message.reply_text(
+                    "Длительность процедуры (минут):\nВыберите или введите число:",
+                    reply_markup=kb
+                )
+                return True
+        await update.message.reply_text("Выберите из списка")
+        return True
+
+    elif state == ServiceDurationState.DURATION:
+        try:
+            mins = int(text)
+            db.cursor.execute("UPDATE services SET duration_minutes=? WHERE id=? AND business_id=?",
+                              (mins, context.user_data['dur_service_id'], business_id))
+            db.conn.commit()
+            await update.message.reply_text(
+                f"Длительность «{context.user_data['dur_service_name']}» — {mins} мин.",
+                reply_markup=main_keyboard(business_id)
+            )
+            context.user_data.pop('dur_state', None)
+        except ValueError:
+            await update.message.reply_text("Введите число минут")
+        return True
+
+    return False
+
+async def handle_tasks_menu(update, context, business_id):
+    kb = ReplyKeyboardMarkup([
+        ["Создать задачу", "Все задачи"],
+        ["Выполненные", "Открытые"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text("📌 Задачи сотрудникам:", reply_markup=kb)
+
+async def handle_task_flow(update, context, business_id):
+    state = context.user_data.get('task_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    if state == TaskState.TITLE:
+        context.user_data['task_title'] = text
+        context.user_data['task_state'] = TaskState.DESCRIPTION
+        await update.message.reply_text(
+            "Описание задачи (или отправьте - чтобы пропустить):",
+            reply_markup=ReplyKeyboardRemove()
+        )
+        return True
+
+    elif state == TaskState.DESCRIPTION:
+        context.user_data['task_desc'] = "" if text == "-" else text
+        emps = db.get_employees(business_id)
+        if not emps:
+            await update.message.reply_text("Нет сотрудников. Добавьте сначала в разделе «👥 Сотрудники»")
+            context.user_data.pop('task_state', None)
+            return True
+        context.user_data['task_state'] = TaskState.ASSIGN_EMPLOYEE
+        kb = ReplyKeyboardMarkup([[e[1]] for e in emps] + [["Всем сотрудникам"]], resize_keyboard=True)
+        await update.message.reply_text("Кому назначить задачу?", reply_markup=kb)
+        return True
+
+    elif state == TaskState.ASSIGN_EMPLOYEE:
+        emps = db.get_employees(business_id)
+        if text == "Всем сотрудникам":
+            context.user_data['task_emp_id'] = 0
+            context.user_data['task_emp_name'] = "Все сотрудники"
+        else:
+            matched = [(e[0], e[1]) for e in emps if e[1] == text]
+            if not matched:
+                await update.message.reply_text("Выберите из списка")
+                return True
+            context.user_data['task_emp_id'] = matched[0][0]
+            context.user_data['task_emp_name'] = matched[0][1]
+        context.user_data['task_state'] = TaskState.DEADLINE
+        await update.message.reply_text(
+            "Дедлайн (ДД.ММ.ГГГГ) или отправьте - если без дедлайна:",
+            reply_markup=ReplyKeyboardRemove()
+        )
+        return True
+
+    elif state == TaskState.DEADLINE:
+        deadline = ""
+        if text != "-":
+            try:
+                datetime.strptime(text, "%d.%m.%Y")
+                deadline = text
+            except ValueError:
+                await update.message.reply_text("Формат: ДД.ММ.ГГГГ  или  -")
+                return True
+
+        user_id = update.effective_user.id
+        emp_id = context.user_data['task_emp_id']
+        emp_name = context.user_data['task_emp_name']
+
+        if emp_id == 0:
+            emps = db.get_employees(business_id)
+            for e in emps:
+                task_id = db.create_task(
+                    business_id,
+                    context.user_data['task_title'],
+                    context.user_data['task_desc'],
+                    e[0], e[1], deadline, user_id
+                )
+                db.cursor.execute("SELECT telegram_id FROM employees WHERE id=?", (e[0],))
+                row = db.cursor.fetchone()
+                if row and row[0]:
+                    try:
+                        deadline_str = f"\n📅 Дедлайн: {deadline}" if deadline else ""
+                        desc_str = f"\n📝 {context.user_data['task_desc']}" if context.user_data['task_desc'] else ""
+                        await context.bot.send_message(
+                            row[0],
+                            f"*Новая задача #{task_id}*\n\n"
+                            f"*{context.user_data['task_title']}*"
+                            f"{desc_str}{deadline_str}\n\n"
+                            f"Когда выполните — напишите: `done_{task_id}`",
+                            parse_mode="Markdown"
+                        )
+                    except Exception:
+                        pass
+        else:
+            task_id = db.create_task(
+                business_id,
+                context.user_data['task_title'],
+                context.user_data['task_desc'],
+                emp_id, emp_name, deadline, user_id
+            )
+            db.cursor.execute("SELECT telegram_id FROM employees WHERE id=?", (emp_id,))
+            row = db.cursor.fetchone()
+            if row and row[0]:
+                try:
+                    deadline_str = f"\n📅 Дедлайн: {deadline}" if deadline else ""
+                    desc_str = f"\n📝 {context.user_data['task_desc']}" if context.user_data['task_desc'] else ""
+                    await context.bot.send_message(
+                        row[0],
+                        f"*Новая задача #{task_id}*\n\n"
+                        f"*{context.user_data['task_title']}*"
+                        f"{desc_str}{deadline_str}\n\n"
+                        f"Когда выполните — напишите: `done_{task_id}`",
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    pass
+
+        deadline_str = f", дедлайн {deadline}" if deadline else ""
+        await update.message.reply_text(
+            f"Задача создана!\n\n"
+            f"*{context.user_data['task_title']}*\n"
+            f"Исполнитель: {emp_name}{deadline_str}",
+            parse_mode="Markdown",
+            reply_markup=main_keyboard(business_id)
+        )
+        context.user_data.pop('task_state', None)
+        return True
+
+    return False
+
+def format_tasks_list(tasks) -> str:
+    if not tasks:
+        return "Задач нет."
+    icons = {"open": "⏳", "done": "✅", "cancelled": "❌"}
+    msg = ""
+    for t in tasks:
+        icon = icons.get(t[7], "•")         
+        deadline_str = f"  📅 {t[6]}" if t[6] else ""  
+        desc_str = f"\n   {t[3]}" if t[3] else ""        
+        msg += f"{icon} *#{t[0]}* {t[2]}{desc_str}\n   👤 {t[5]}{deadline_str}\n\n"
+    return msg
+
+async def handle_pnl_menu(update, context, business_id):
+    kb = ReplyKeyboardMarkup([
+        ["Ввести данные за месяц", "Текущий P&L"],
+        ["История P&L", "Анализ"],
+        ["Главное меню"]
+    ], resize_keyboard=True)
+    await update.message.reply_text(
+        "*P&L — Отчёт о прибылях и убытках*\n\n"
+        "Введите данные за месяц и бот рассчитает:\n"
+        "• Валовую прибыль\n• Операционную прибыль\n"
+        "• Чистую прибыль\n• Маржу\n• Точку безубыточности",
+        parse_mode="Markdown",
+        reply_markup=kb
+    )
+
+async def handle_pnl_flow(update, context, business_id):
+    state = context.user_data.get('pnl_state')
+    text = update.message.text
+    if not state:
+        return False
+
+    prompts = {
+        PnlState.REVENUE:    ("Выручка (доходы от продаж/услуг, руб):", PnlState.COGS),
+        PnlState.COGS:       ("Себестоимость (закупка, материалы, руб):", PnlState.SALARY),
+        PnlState.SALARY:     ("Зарплата сотрудников (руб):", PnlState.RENT),
+        PnlState.RENT:       ("Аренда (руб):", PnlState.MARKETING),
+        PnlState.MARKETING:  ("Маркетинг и реклама (руб, или 0):", PnlState.OTHER),
+        PnlState.OTHER:      ("Прочие расходы (руб, или 0):", PnlState.NOTE),
+    }
+
+    field_map = {
+        PnlState.REVENUE:   'pnl_revenue',
+        PnlState.COGS:      'pnl_cogs',
+        PnlState.SALARY:    'pnl_salary',
+        PnlState.RENT:      'pnl_rent',
+        PnlState.MARKETING: 'pnl_marketing',
+        PnlState.OTHER:     'pnl_other',
+    }
+
+    if state in field_map:
+        try:
+            val = float(text.replace(" ", "").replace(",", "."))
+            context.user_data[field_map[state]] = val
+            _, next_state = prompts[state]
+            context.user_data['pnl_state'] = next_state
+            if next_state == PnlState.NOTE:
+                await update.message.reply_text("Заметка к периоду (или отправьте -):")
+            else:
+                next_prompt, _ = prompts[next_state]
+                await update.message.reply_text(next_prompt)
+        except ValueError:
+            await update.message.reply_text("Введите число (например: 150000)")
+        return True
+
+    elif state == PnlState.NOTE:
+        note = "" if text == "-" else text
+        period = context.user_data.get('pnl_period', datetime.now().strftime("%Y-%m"))
+
+        r  = context.user_data.get('pnl_revenue', 0)
+        c  = context.user_data.get('pnl_cogs', 0)
+        s  = context.user_data.get('pnl_salary', 0)
+        re = context.user_data.get('pnl_rent', 0)
+        m  = context.user_data.get('pnl_marketing', 0)
+        o  = context.user_data.get('pnl_other', 0)
+
+        db.save_pnl(business_id, period, r, c, s, re, m, o, note)
+
+        gross_profit   = r - c
+        total_expenses = s + re + m + o
+        operating_profit = gross_profit - total_expenses
+        net_profit     = operating_profit
+        gross_margin   = (gross_profit / r * 100) if r > 0 else 0
+        net_margin     = (net_profit / r * 100) if r > 0 else 0
+        fixed_costs    = re + s
+        variable_costs = c + m + o
+        breakeven      = fixed_costs / (1 - variable_costs / r) if r > 0 else 0
+
+        def fmt(x): return f"{x:,.0f}".replace(",", " ")
+
+        trend = ""
+        prev_period = (datetime.now() - timedelta(days=30)).strftime("%Y-%m")
+        prev = db.get_pnl(business_id, prev_period)
+        if prev:
+            prev_net = prev[2] - prev[3] - prev[4] - prev[5] - prev[6] - prev[7]
+            diff = net_profit - prev_net
+            sign = "▲" if diff > 0 else "▼"
+            trend = f"\n\n📊 vs прошлый месяц: {sign} {fmt(abs(diff))} руб"
+
+        icon = "🟢" if net_profit > 0 else ("🔴" if net_profit < 0 else "🟡")
+
+        msg = (
+            f"*P&L за {period}*\n\n"
+            f"Выручка:              {fmt(r)} руб\n"
+            f"Себестоимость:       −{fmt(c)} руб\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Валовая прибыль:     {fmt(gross_profit)} руб  ({gross_margin:.1f}%)\n\n"
+            f"Зарплата:            −{fmt(s)} руб\n"
+            f"Аренда:              −{fmt(re)} руб\n"
+            f"Маркетинг:           −{fmt(m)} руб\n"
+            f"Прочее:              −{fmt(o)} руб\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"{icon} Чистая прибыль:     {fmt(net_profit)} руб  ({net_margin:.1f}%)\n\n"
+            f"📍 Точка безубыточности: {fmt(breakeven)} руб"
+            f"{trend}"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_keyboard(business_id))
+        context.user_data.pop('pnl_state', None)
+        return True
+
+    return False
+
+def calc_pnl_from_row(row):
+    r  = row[3]; c = row[4]; s = row[5]
+    re = row[6]; m = row[7]; o = row[8]
+    gross  = r - c
+    net    = gross - s - re - m - o
+    margin = (net / r * 100) if r > 0 else 0
+    return r, c, s, re, m, o, gross, net, margin
+
+
+def parse_quick_cash(text: str):
+    m = re.match(r'^([+\-])\s*(\d+[\d\s,\.]*)\s*(.*)', text.strip())
+    if not m:
+        return None
+    direction = "income" if m.group(1) == "+" else "expense"
+    try:
+        amount = float(m.group(2).replace(" ", "").replace(",", "."))
+    except ValueError:
+        return None
+    label = m.group(3).strip() or ("доход" if direction == "income" else "расход")
+    return amount, direction, label
+
+async def show_quick_cash_summary(update, business_id):
+    rows = db.get_quick_cash_summary(business_id, days=30)
+    income   = next((r[1] for r in rows if r[0] == "income"),   0)
+    expenses = next((r[1] for r in rows if r[0] == "expense"),  0)
+    profit   = income - expenses
+
+    recent = db.get_quick_cash_list(business_id, days=7)
+    recent_str = ""
+    for row in recent[:10]:
+        sign = "+" if row[1] == "income" else "−"
+        recent_str += f"`{sign}{row[0]:,.0f}` {row[2]}\n"
+
+    icon = "🟢" if profit > 0 else "🔴"
+    msg = (
+        f"*Быстрая касса (30 дней)*\n\n"
+        f"Приход:  {income:,.0f} руб\n"
+        f"Расход:  {expenses:,.0f} руб\n"
+        f"━━━━━━━━━━\n"
+        f"{icon} Итого:   {profit:,.0f} руб\n\n"
+        f"*Последние 7 дней:*\n{recent_str}\n"
+        f"_Введите +сумма описание или −сумма описание_"
+    )
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
+    for owner_id in OWNER_ID:
+        try:
+            db.cursor.execute("SELECT id FROM businesses WHERE owner_id=?", (owner_id,))
+            biz = db.cursor.fetchone()
+            if not biz:
+                continue
+            business_id = biz[0]
+            today = datetime.now().strftime("%d.%m.%Y")
+
+            today_rev_rows = await zd_analytics._q("""
+                SELECT r.date FROM requests r
+                WHERE r.status IN ('approved','completed')
+                  AND DATE(datetime(r.date,'localtime')) = DATE('now','localtime')
+            """)
+            today_revenue = 0
+            for row in today_rev_rows:
+                try:
+                    dp, tp = row["date"].split(" ")
+                    price, _ = get_slot_price(dp, tp)
+                    today_revenue += price
+                except Exception:
+                    pass
+
+            practice_rows = await zd_analytics._q(
+                "SELECT COUNT(*) as cnt FROM payments "
+                "WHERE category='practice' AND DATE(timestamp)=DATE('now','localtime')"
+            )
+            today_revenue += (practice_rows[0]["cnt"] if practice_rows else 0) * 300
+
+            daily = db.get_daily_report(business_id, today)
+
+            msg = (
+                f"🌙 *Итог дня — {today}*\n\n"
+                f"✅ Одобрено записей: {daily['bookings']}\n"
+                f"❌ Отклонено: {daily['cancels']}\n"
+                f"💰 Расчётная выручка: {today_revenue:,} руб\n\n"
+                f"_Отчёт сформирован автоматически_"
+            )
+            await context.bot.send_message(owner_id, msg, parse_mode="Markdown")
+        except Exception as e:
+            log.warning("Ошибка автоотчёта для %s: %s", owner_id, e)
+
+print("=" * 50)
+print("🚀 ЗАПУСК БОТОВ")
+print("=" * 50)
+
+business_app = Application.builder().token(TOKEN_BUSINESS).build()
+
+business_app.add_handler(CommandHandler("start", start_business))
+business_app.add_handler(CommandHandler("menu", menu_command))
+business_app.add_handler(CommandHandler("report", report_command))
+business_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, business_message_handler))
+
+print("✅ Боты сконфигурированы")
+
+
+async def run_bots():
+    await business_app.initialize()
+    await business_app.start()
+
+    business_app.job_queue.run_repeating(check_reminders, interval=60, first=10)
+    business_app.job_queue.run_daily(send_daily_summary, time=dtime(21, 0))
+
+    await business_app.updater.start_polling(drop_pending_updates=True)
+
+    await asyncio.Event().wait()
+
+
+try:
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(run_bots())
+except KeyboardInterrupt:
+    print("\n👋 Останавливаем бота...")
+    loop.run_until_complete(business_app.stop())
+    print("✅ Бот остановлен")
+except Exception as e:
+    print(f"❌ Ошибка: {e}")
