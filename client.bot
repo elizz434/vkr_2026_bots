@@ -1,1 +1,1596 @@
+import asyncio
+import logging
+import os
+import re
+import os
+from dotenv import load_dotenv
+load_dotenv()
+from collections import defaultdict
+from datetime import datetime, timedelta
 
+from googleapiclient.discovery import build
+from google.oauth2.service_account import Credentials
+
+import aiosqlite
+import nest_asyncio
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    InputMediaVideo,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
+
+nest_asyncio.apply()
+
+
+TOKEN = os.getenv("ZALDENA_TOKEN")
+GROUP_CHAT_ID = ...
+ADMIN_IDS     = [...]
+SPECIALIST_ID = ...   
+DENIS_ID      = ...   
+
+CALENDAR_KEY_FILE = "..."
+CALENDAR_ID       = "..."
+
+try:
+    _BASE = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    _BASE = os.getcwd()
+
+DB_PATH = os.path.join(_BASE, "visits.db")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[
+        logging.FileHandler(os.path.join(_BASE, "bot.log"), encoding="utf-8"),
+        logging.StreamHandler(),
+    ],
+)
+log = logging.getLogger(__name__)
+
+class Database:
+    def __init__(self, path: str = DB_PATH):
+        self.path = path
+        self._db: aiosqlite.Connection | None = None
+
+    async def init(self):
+        self._db = await aiosqlite.connect(self.path)
+        self._db.row_factory = aiosqlite.Row
+        await self._db.execute("PRAGMA journal_mode=WAL;")
+        await self._db.execute("PRAGMA synchronous=NORMAL;")
+        await self._create_tables()
+        await self._seed_defaults()
+        log.info("[DB] Готова: %s", self.path)
+
+    async def close(self):
+        if self._db:
+            await self._db.close()
+
+    async def _create_tables(self):
+        await self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id       INTEGER PRIMARY KEY,
+                fio           TEXT,
+                username      TEXT DEFAULT '',
+                visited_denis INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS user_flags (
+                user_id INTEGER NOT NULL,
+                key     TEXT    NOT NULL,
+                value   TEXT,
+                PRIMARY KEY (user_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS requests (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     INTEGER NOT NULL,
+                date        TEXT    NOT NULL,
+                status      TEXT    DEFAULT 'pending',
+                remind_sent INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS payments (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id   INTEGER,
+                file_id   TEXT,
+                caption   TEXT,
+                category  TEXT    DEFAULT '',
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type     TEXT NOT NULL,
+                title          TEXT NOT NULL,
+                date_str       TEXT NOT NULL,
+                price          REAL DEFAULT 0,
+                description    TEXT,
+                is_active      INTEGER DEFAULT 1,
+                timestamp      DATETIME DEFAULT CURRENT_TIMESTAMP,
+                poster_file_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS event_signups (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id  INTEGER NOT NULL,
+                user_id   INTEGER NOT NULL,
+                fio       TEXT,
+                username  TEXT,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS products (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                name      TEXT NOT NULL,
+                price     REAL NOT NULL,
+                is_active INTEGER DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS anonymous_questions (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id       INTEGER NOT NULL,
+                specialist_id INTEGER NOT NULL,
+                question      TEXT    NOT NULL,
+                answer        TEXT,
+                status        TEXT    DEFAULT 'waiting'
+            );
+            CREATE TABLE IF NOT EXISTS open_questions (
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id  INTEGER NOT NULL,
+                question TEXT    NOT NULL,
+                status   TEXT    DEFAULT 'waiting'
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT
+            );
+            CREATE TABLE IF NOT EXISTS section_media (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                section    TEXT    NOT NULL,
+                file_id    TEXT    NOT NULL,
+                file_type  TEXT    NOT NULL DEFAULT 'photo',
+                sort_order INTEGER DEFAULT 0,
+                timestamp  DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS schedule (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id   TEXT,
+                caption   TEXT,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS button_clicks (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                button     TEXT    NOT NULL,
+                clicked_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS event_log (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                event_type TEXT    NOT NULL,
+                payload    TEXT    DEFAULT '',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+           );
+        """)
+        await self._db.commit()
+
+    async def _seed_defaults(self):
+        defaults = [
+            ("rental",                "<b>Аренда зала</b>\n\nНапишите администратору: @zaldena"),
+            ("denis_intro",           "<b>Записаться к Денису</b>\n\nВыберите формат занятия:"),
+            ("denis_beginners",       "<b>Группа начинающих</b>\n\nОписание. Заполните через /admin."),
+            ("denis_advanced",        "<b>Группа продолжающих</b>\n\nОписание. Заполните через /admin."),
+            ("denis_individual",      "<b>Индивидуальные занятия</b>\n\nОписание. Заполните через /admin."),
+            ("practice_intro",        "<b>Свободная практика</b>\n\nСамостоятельные занятия в зале."),
+            ("practice_date_format",  "ДД.ММ.ГГГГ ЧЧ:ММ  (например: 25.10.2025 14:00)"),
+            ("payment_details",       "<b>Реквизиты (практика):</b>\n\n+79251471030 (Сбербанк)"),
+            ("goods_payment_details", "<b>Реквизиты (товары):</b>\n\nЗаполните через /admin."),
+            ("about",                 "<b>О нас</b>\n\nДобавьте описание через /admin."),
+            ("question_info",         "Задайте вопрос администратору: @zaldena"),
+        ]
+        for key, value in defaults:
+            await self._db.execute(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, value)
+            )
+        await self._db.commit()
+        migrations = [
+            "ALTER TABLE products ADD COLUMN is_active INTEGER DEFAULT 1",
+            "ALTER TABLE events ADD COLUMN poster_file_id TEXT",
+            "ALTER TABLE requests ADD COLUMN remind_sent INTEGER DEFAULT 0",
+        ]
+        for sql in migrations:
+            try:
+                await self._db.execute(sql)
+                await self._db.commit()
+            except Exception:
+                pass  
+
+    async def get_user(self, user_id: int):
+        async with self._db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)) as c:
+            return await c.fetchone()
+
+    async def upsert_user_meta(self, user_id: int, username: str):
+        await self._db.execute(
+            "INSERT INTO users (user_id, username) VALUES (?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username",
+            (user_id, username),
+        )
+        await self._db.commit()
+
+    async def register_user(self, user_id: int, fio: str, username: str):
+        await self._db.execute(
+            "INSERT INTO users (user_id, fio, username) VALUES (?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET fio=excluded.fio, username=excluded.username",
+            (user_id, fio, username),
+        )
+        await self._db.commit()
+
+    async def mark_visited_denis(self, user_id: int):
+        await self._db.execute("UPDATE users SET visited_denis=1 WHERE user_id=?", (user_id,))
+        await self._db.commit()
+
+    async def get_all_users(self):
+        async with self._db.execute("SELECT * FROM users") as c:
+            return await c.fetchall()
+
+    async def set_flag(self, user_id: int, key: str, value: str | None):
+        if value is None:
+            await self._db.execute("DELETE FROM user_flags WHERE user_id=? AND key=?", (user_id, key))
+        else:
+            await self._db.execute(
+                "INSERT INTO user_flags (user_id, key, value) VALUES (?,?,?) "
+                "ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value",
+                (user_id, key, value),
+            )
+        await self._db.commit()
+
+    async def get_flag(self, user_id: int, key: str) -> str | None:
+        async with self._db.execute(
+            "SELECT value FROM user_flags WHERE user_id=? AND key=?", (user_id, key)
+        ) as c:
+            row = await c.fetchone()
+            return row["value"] if row else None
+
+    async def create_request(self, user_id: int, date: str) -> int:
+        async with self._db.execute(
+            "INSERT INTO requests (user_id, date) VALUES (?,?)", (user_id, date)
+        ) as c:
+            rowid = c.lastrowid
+        await self._db.commit()
+        return rowid
+
+    async def get_request(self, request_id: int):
+        async with self._db.execute("SELECT * FROM requests WHERE id=?", (request_id,)) as c:
+            return await c.fetchone()
+
+    async def update_request_status(self, request_id: int, status: str):
+        await self._db.execute("UPDATE requests SET status=? WHERE id=?", (status, request_id))
+        await self._db.commit()
+
+    async def get_pending_unreminded(self, minutes: int = 10):
+        async with self._db.execute(
+            "SELECT id, user_id FROM requests WHERE status='pending' AND remind_sent=0"
+        ) as c:
+            return await c.fetchall()
+
+    async def mark_remind_sent(self, request_id: int):
+        await self._db.execute("UPDATE requests SET remind_sent=1 WHERE id=?", (request_id,))
+        await self._db.commit()
+
+    async def has_approved_request(self, user_id: int) -> bool:
+        async with self._db.execute(
+            "SELECT id FROM requests WHERE user_id=? AND status='approved' LIMIT 1", (user_id,)
+        ) as c:
+            return (await c.fetchone()) is not None
+
+    async def get_all_requests(self):
+        async with self._db.execute(
+            "SELECT r.id, r.user_id, u.fio, r.date, r.status "
+           "FROM requests r JOIN users u ON r.user_id=u.user_id ORDER BY r.id DESC"
+        ) as c:
+            return await c.fetchall()
+    
+    async def save_payment(self, user_id: int, file_id: str, caption: str, category: str = ""):
+        await self._db.execute(
+            "INSERT INTO payments (user_id, file_id, caption, category) VALUES (?,?,?,?)",
+            (user_id, file_id, caption, category),
+        )
+        await self._db.commit()
+
+    async def get_payments_by_category(self, category: str):
+        async with self._db.execute(
+            "SELECT p.id, u.fio, u.username, p.caption, p.timestamp "
+            "FROM payments p JOIN users u ON p.user_id=u.user_id "
+            "WHERE p.category=? ORDER BY p.timestamp DESC",
+            (category,),
+        ) as c:
+            return await c.fetchall()
+
+    async def add_event(self, event_type: str, title: str, date_str: str, price: float, description: str = "") -> int:
+        async with self._db.execute(
+            "INSERT INTO events (event_type, title, date_str, price, description) VALUES (?,?,?,?,?)",
+            (event_type, title, date_str, price, description),
+        ) as c:
+            rowid = c.lastrowid
+        await self._db.commit()
+        return rowid
+
+    async def get_active_events(self, event_type: str | None = None):
+        if event_type:
+            async with self._db.execute(
+                "SELECT * FROM events WHERE is_active=1 AND event_type=? ORDER BY date_str", (event_type,)
+            ) as c:
+                return await c.fetchall()
+        async with self._db.execute("SELECT * FROM events WHERE is_active=1 ORDER BY date_str") as c:
+            return await c.fetchall()
+
+    async def get_event(self, event_id: int):
+        async with self._db.execute("SELECT * FROM events WHERE id=?", (event_id,)) as c:
+            return await c.fetchone()
+
+    async def deactivate_event(self, event_id: int):
+        await self._db.execute("UPDATE events SET is_active=0 WHERE id=?", (event_id,))
+        await self._db.commit()
+
+    async def set_event_poster(self, event_id: int, file_id: str):
+        await self._db.execute("UPDATE events SET poster_file_id=? WHERE id=?", (file_id, event_id))
+        await self._db.commit()
+
+    async def signup_event(self, event_id: int, user_id: int, fio: str, username: str):
+        await self._db.execute(
+            "INSERT OR IGNORE INTO event_signups (event_id, user_id, fio, username) VALUES (?,?,?,?)",
+            (event_id, user_id, fio, username),
+        )
+        await self._db.commit()
+
+    async def get_event_signups(self, event_id: int):
+        async with self._db.execute(
+            "SELECT fio, username FROM event_signups WHERE event_id=? ORDER BY timestamp", (event_id,)
+        ) as c:
+            return await c.fetchall()
+
+    async def add_product(self, name: str, price: float) -> int:
+        async with self._db.execute(
+            "INSERT INTO products (name, price) VALUES (?,?)", (name, price)
+        ) as c:
+            rowid = c.lastrowid
+        await self._db.commit()
+        return rowid
+
+    async def get_active_products(self):
+        async with self._db.execute("SELECT * FROM products WHERE is_active=1 ORDER BY name") as c:
+            return await c.fetchall()
+
+    async def deactivate_product(self, product_id: int):
+        await self._db.execute("UPDATE products SET is_active=0 WHERE id=?", (product_id,))
+        await self._db.commit()
+
+    async def get_goods_revenue(self):
+        async with self._db.execute("SELECT COUNT(*) FROM payments WHERE category='goods'") as c:
+            row = await c.fetchone()
+            return row[0] if row else 0
+
+    async def add_section_media(self, section: str, file_id: str, file_type: str):
+        async with self._db.execute(
+            "SELECT COALESCE(MAX(sort_order),-1)+1 FROM section_media WHERE section=?", (section,)
+        ) as c:
+            row = await c.fetchone()
+            order = row[0] if row else 0
+        await self._db.execute(
+            "INSERT INTO section_media (section, file_id, file_type, sort_order) VALUES (?,?,?,?)",
+            (section, file_id, file_type, order),
+        )
+        await self._db.commit()
+
+    async def get_section_media(self, section: str):
+        async with self._db.execute(
+            "SELECT file_id, file_type FROM section_media WHERE section=? ORDER BY sort_order", (section,)
+        ) as c:
+            return await c.fetchall()
+
+    async def clear_section_media(self, section: str):
+        await self._db.execute("DELETE FROM section_media WHERE section=?", (section,))
+        await self._db.commit()
+
+    async def update_schedule(self, file_id: str, caption: str):
+        await self._db.execute("DELETE FROM schedule")
+        await self._db.execute("INSERT INTO schedule (file_id, caption) VALUES (?,?)", (file_id, caption))
+        await self._db.commit()
+
+    async def save_open_question(self, user_id: int, question: str) -> int:
+        async with self._db.execute(
+            "INSERT INTO open_questions (user_id, question) VALUES (?,?)", (user_id, question)
+        ) as c:
+            rowid = c.lastrowid
+        await self._db.commit()
+        return rowid
+
+    async def save_anon_question(self, user_id: int, specialist_id: int, question: str) -> int:
+        async with self._db.execute(
+            "INSERT INTO anonymous_questions (user_id, specialist_id, question) VALUES (?,?,?)",
+            (user_id, specialist_id, question),
+        ) as c:
+            rowid = c.lastrowid
+        await self._db.commit()
+        return rowid
+
+    async def get_anon_question(self, question_id: int):
+        async with self._db.execute("SELECT * FROM anonymous_questions WHERE id=?", (question_id,)) as c:
+            return await c.fetchone()
+
+    async def answer_anon_question(self, question_id: int, answer: str):
+        await self._db.execute(
+            "UPDATE anonymous_questions SET answer=?, status='answered' WHERE id=?", (answer, question_id)
+        )
+        await self._db.commit()
+
+    async def get_anon_questions(self):
+        async with self._db.execute(
+            "SELECT id, question, answer, status FROM anonymous_questions ORDER BY id DESC"
+        ) as c:
+            return await c.fetchall()
+
+    async def get_setting(self, key: str) -> str | None:
+        async with self._db.execute("SELECT value FROM settings WHERE key=?", (key,)) as c:
+            row = await c.fetchone()
+            return row["value"] if row else None
+
+    async def set_setting(self, key: str, value: str):
+        await self._db.execute(
+            "INSERT INTO settings (key, value) VALUES (?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        await self._db.commit()
+
+    async def log_event(self, user_id: int, event_type: str, payload: str = ""):
+        await self._db.execute(
+            "INSERT INTO event_log (user_id, event_type, payload) VALUES (?,?,?)",
+            (user_id, event_type, payload)
+        )
+        await self._db.commit()
+
+    @staticmethod
+    async def get_free_slots(days_ahead: int = 30) -> str:
+        try:
+            loop = asyncio.get_event_loop()
+            creds = Credentials.from_service_account_file(
+                CALENDAR_KEY_FILE,
+                scopes=["https://www.googleapis.com/auth/calendar.readonly"]
+            )
+            service = build("calendar", "v3", credentials=creds)
+            now = datetime.utcnow().isoformat() + "Z"
+            end = (datetime.utcnow() + timedelta(days=days_ahead)).isoformat() + "Z"
+
+            events_result = await loop.run_in_executor(
+                None,
+                lambda: service.events().list(
+                    calendarId=CALENDAR_ID,
+                    timeMin=now, timeMax=end,
+                    singleEvents=True, orderBy="startTime"
+                ).execute()
+            )
+
+            items = events_result.get("items", [])
+            if not items:
+                return "Свободных слотов пока нет."
+
+            WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+            days      = defaultdict(list)
+            day_labels: dict[str, str] = {}
+
+            for item in items:
+                start = item["start"].get("dateTime", item["start"].get("date", ""))
+                try:
+                    dt      = datetime.fromisoformat(start.replace("Z", "+00:00"))
+                    day_key = dt.strftime("%d.%m")
+                    day_labels[day_key] = f"{day_key} {WEEKDAYS[dt.weekday()]}"
+                    days[day_key].append(dt.strftime("%H:%M"))
+                except Exception:
+                    pass
+
+            msg = "<b>Зал работает с 10:00 до 23:00. Расписание ЗАНЯТЫХ слотов:</b>\n\n"
+            for day_key in sorted(days.keys(), key=lambda d: datetime.strptime(d, "%d.%m")):
+                msg += f"<b>{day_labels[day_key]}</b>  {'  '.join(days[day_key])}\n"
+            return msg
+
+        except Exception as e:
+            log.warning("Ошибка Google Calendar: %s", e)
+            return ""
+
+    async def log_click(self, user_id: int, button: str):
+        await self._db.execute(
+            "INSERT INTO button_clicks (user_id, button) VALUES (?,?)",
+            (user_id, button)
+        )
+        await self._db.commit()
+
+class RegState(StatesGroup):
+    waiting_fio = State()
+
+class DenisState(StatesGroup):
+    choosing_type   = State()
+    waiting_confirm = State()
+    waiting_about   = State()   
+
+class VisitState(StatesGroup):
+    waiting_date = State()
+
+class EventState(StatesGroup):
+    choosing_type   = State()
+    choosing_event  = State()
+    waiting_payment = State()
+
+class GoodsState(StatesGroup):
+    choosing_product = State()
+    waiting_payment  = State()
+
+class AnonState(StatesGroup):
+    waiting_question = State()
+
+class AnonAnswerState(StatesGroup):
+    waiting_answer = State()
+
+class AdminState(StatesGroup):
+    editing_text       = State()
+    uploading_media    = State()
+    adding_event       = State()
+    adding_product     = State()
+    answering_question = State() 
+
+class QuestionState(StatesGroup):
+    waiting_question = State()
+
+
+bot    = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp     = Dispatcher(storage=MemoryStorage())
+router = Router()
+dp.include_router(router)
+db     = Database()
+
+
+def main_menu_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Аренда"),            KeyboardButton(text="Записаться к Денису")],
+            [KeyboardButton(text="Свободная практика"), KeyboardButton(text="Мероприятия")],
+            [KeyboardButton(text="Оплата товаров"),     KeyboardButton(text="О нас")],
+            [KeyboardButton(text="Вопрос"),             KeyboardButton(text="Анонимный вопрос")],
+        ],
+        resize_keyboard=True,
+    )
+
+def cancel_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="Отмена")]],
+        resize_keyboard=True,
+    )
+
+def media_upload_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="Готово"), KeyboardButton(text="Очистить всё")]],
+        resize_keyboard=True,
+    )
+
+def denis_type_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Группа начинающих"),  KeyboardButton(text="Группа продолжающих")],
+            [KeyboardButton(text="Индивидуальные"),      KeyboardButton(text="Назад")],
+        ],
+        resize_keyboard=True, one_time_keyboard=True,
+    )
+
+def yes_no_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="Да, хочу прийти"), KeyboardButton(text="Нет, спасибо")]],
+        resize_keyboard=True, one_time_keyboard=True,
+    )
+
+def about_ask_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="Да, расскажите"), KeyboardButton(text="Нет, спасибо")]],
+        resize_keyboard=True, one_time_keyboard=True,
+    )
+
+def event_type_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="Джем"), KeyboardButton(text="Опентолк"), KeyboardButton(text="Просмотр")],
+            [KeyboardButton(text="Назад")],
+        ],
+        resize_keyboard=True, one_time_keyboard=True,
+    )
+
+def admin_inline_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Пользователи",         callback_data="admin:users"),
+         InlineKeyboardButton(text="Заявки",               callback_data="admin:requests")],
+        [InlineKeyboardButton(text="Чеки",                 callback_data="admin:payments"),
+         InlineKeyboardButton(text="Вопросы",              callback_data="admin:questions")],
+        [InlineKeyboardButton(text="Тексты",               callback_data="admin:texts"),
+         InlineKeyboardButton(text="Рассылка",             callback_data="admin:broadcast")],
+        [InlineKeyboardButton(text="Расписание",           callback_data="admin:schedule")],
+        [InlineKeyboardButton(text="Медиа: Аренда",        callback_data="admin:media_rental"),
+         InlineKeyboardButton(text="Медиа: Денис",         callback_data="admin:media_denis"),
+         InlineKeyboardButton(text="Медиа: О нас",         callback_data="admin:media_about")],
+        [InlineKeyboardButton(text="Добавить мероприятие", callback_data="admin:add_event"),
+         InlineKeyboardButton(text="Добавить товар",       callback_data="admin:add_product")],
+        [InlineKeyboardButton(text="Удалить мероприятие",  callback_data="admin:del_event"),
+         InlineKeyboardButton(text="Удалить товар",        callback_data="admin:del_product")],
+        [InlineKeyboardButton(text="Статистика мероприятий", callback_data="admin:event_stats"),
+         InlineKeyboardButton(text="Статистика товаров",   callback_data="admin:goods_stats")],
+        [InlineKeyboardButton(text="❌ No-show",            callback_data="admin:noshow_list"),
+         InlineKeyboardButton(text="✅ Занятие проведено",  callback_data="admin:done_list")],
+    ])
+
+def text_edit_kb() -> InlineKeyboardMarkup:
+    keys = [
+        ("Аренда",                     "edit:rental"),
+        ("Денис: вступление",          "edit:denis_intro"),
+        ("Денис: начинающие",          "edit:denis_beginners"),
+        ("Денис: продолжающие",        "edit:denis_advanced"),
+        ("Денис: индивидуальные",      "edit:denis_individual"),
+        ("Свободная практика",         "edit:practice_intro"),
+        ("Реквизиты (практика)",       "edit:payment_details"),
+        ("Реквизиты (товары)",         "edit:goods_payment_details"),
+        ("О нас",                      "edit:about"),
+        ("Вопрос (контакт)",           "edit:question_info"),
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d)] for t, d in keys]
+    )
+
+async def notify_admins(text: str):
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, text)
+        except Exception as e:
+            log.warning("Не удалось уведомить %s: %s", aid, e)
+
+async def txt(key: str, default: str = "") -> str:
+    return await db.get_setting(key) or default
+
+async def show_main_menu(user_id: int, msg: str = "Выберите действие:"):
+    await bot.send_message(user_id, msg, reply_markup=main_menu_kb())
+
+async def send_section(chat_id: int, section: str, text: str):
+    rows = await db.get_section_media(section)
+    if not rows:
+        await bot.send_message(chat_id, text)
+        return
+    if len(rows) == 1:
+        r = rows[0]
+        if r["file_type"] == "video":
+            await bot.send_video(chat_id, r["file_id"], caption=text)
+        else:
+            await bot.send_photo(chat_id, r["file_id"], caption=text)
+        return
+    group = []
+    for i, r in enumerate(rows[:10]):
+        cap = text if i == 0 else None
+        if r["file_type"] == "video":
+            group.append(InputMediaVideo(media=r["file_id"], caption=cap))
+        else:
+            group.append(InputMediaPhoto(media=r["file_id"], caption=cap))
+    await bot.send_media_group(chat_id, media=group)
+
+async def broadcast(file_id: str, caption: str):
+    users = await db.get_all_users()
+    sent = failed = 0
+    for u in users:
+        try:
+            await bot.send_photo(u["user_id"], file_id, caption=caption)
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception as e:
+            failed += 1
+            log.warning("Рассылка: %s — %s", u["user_id"], e)
+    await notify_admins(f"Рассылка завершена. Отправлено: {sent}, не удалось: {failed}")
+
+async def reminder_task():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            rows = await db.get_pending_unreminded(minutes=10)
+            for row in rows:
+                try:
+                    await bot.send_message(
+                        GROUP_CHAT_ID,
+                        f"Напоминание: заявка #{row['id']} ожидает подтверждения уже больше 10 минут."
+                    )
+                    await db.mark_remind_sent(row["id"])
+                except Exception as e:
+                    log.warning("Ошибка напоминания %s: %s", row["id"], e)
+        except Exception as e:
+            log.warning("Ошибка reminder_task: %s", e)
+
+
+@router.message(Command("start"))
+async def cmd_start(message: Message, state: FSMContext):
+    user_id  = message.from_user.id
+    username = message.from_user.username or ""
+    await db.upsert_user_meta(user_id, username)
+    await state.clear()
+    user = await db.get_user(user_id)
+    if user and user["fio"]:
+        await message.answer(f"Привет, {user['fio']}!", reply_markup=main_menu_kb())
+    else:
+        await message.answer("Привет! Напиши своё <b>ФИО</b> (например: Иванов Иван):")
+        await state.set_state(RegState.waiting_fio)
+
+@router.message(RegState.waiting_fio)
+async def process_fio(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Пожалуйста, отправьте ФИО текстом.")
+        return
+    fio = message.text.strip()
+    if not re.match(r"^[А-Яа-яA-Za-zёЁ\- ]{3,}$", fio):
+        await message.answer("Некорректное ФИО. Пример: Иванов Иван")
+        return
+    user_id  = message.from_user.id
+    username = message.from_user.username or ""
+    await db.register_user(user_id, fio, username)
+    await state.clear()
+    await message.answer(f"Спасибо, <b>{fio}</b>! Вы зарегистрированы.")
+    await show_main_menu(user_id)
+
+
+@router.message(F.text.in_(["Отмена", "Назад", "Главное меню", "Главное меню"]))
+async def handle_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await show_main_menu(message.from_user.id)
+
+@router.message(F.text == "Аренда")
+async def handle_rental(message: Message, state: FSMContext):
+    await db.log_click(message.from_user.id, "Аренда") 
+    await state.clear()
+    await send_section(message.from_user.id, "rental", await txt("rental"))
+
+
+DENIS_TYPE_MAP = {
+    "Группа начинающих":   "denis_beginners",
+    "Группа продолжающих": "denis_advanced",
+    "Индивидуальные":      "denis_individual",
+}
+
+@router.message(F.text == "Записаться к Денису")
+async def handle_denis(message: Message, state: FSMContext):
+    await db.log_click(message.from_user.id, "Записаться к Денису") 
+    await state.clear()
+    await send_section(message.from_user.id, "denis", await txt("denis_intro"))
+    await message.answer("Выберите формат:", reply_markup=denis_type_kb())
+    await state.set_state(DenisState.choosing_type)
+
+@router.message(DenisState.choosing_type, F.text.in_(list(DENIS_TYPE_MAP.keys())))
+async def handle_denis_type(message: Message, state: FSMContext):
+    type_key = DENIS_TYPE_MAP[message.text]
+    await message.answer(await txt(type_key))
+    await message.answer("Хотели бы вы прийти?", reply_markup=yes_no_kb())
+    await state.update_data(denis_label=message.text)
+    await state.set_state(DenisState.waiting_confirm)
+
+@router.message(DenisState.waiting_confirm, F.text == "Да, хочу прийти")
+async def handle_denis_confirm_yes(message: Message, state: FSMContext):
+    user_id  = message.from_user.id
+    data     = await state.get_data()
+    label    = data.get("denis_label", "занятие")
+    user     = await db.get_user(user_id)
+    fio      = user["fio"] if user else "Неизвестный"
+    username = user["username"] if user else ""
+    nick     = f"@{username}" if username else f"ID: {user_id}"
+
+    await db.mark_visited_denis(user_id)
+    await message.answer("Отлично! Ваш запрос отправлен — Денис свяжется с вами в ближайшее время.")
+    await message.answer(
+        "Хотите узнать подробнее о нашем пространстве?",
+        reply_markup=about_ask_kb(),
+    )
+    await state.set_state(DenisState.waiting_about)
+
+@router.message(DenisState.waiting_confirm, F.text == "Нет, спасибо")
+async def handle_denis_confirm_no(message: Message, state: FSMContext):
+    await state.clear()
+    await show_main_menu(message.from_user.id, "Хорошо, возвращайтесь когда будете готовы!")
+
+@router.message(DenisState.waiting_about, F.text == "Да, расскажите")
+async def denis_about_yes(message: Message, state: FSMContext):
+    await db.log_click(message.from_user.id, "Да, расскажите") 
+    await state.clear()
+    await send_section(message.from_user.id, "about", await txt("about", "Информация пока не добавлена."))
+    await show_main_menu(message.from_user.id)
+
+@router.message(DenisState.waiting_about, F.text == "Нет, спасибо")
+async def denis_about_no(message: Message, state: FSMContext):
+    await state.clear()
+    await show_main_menu(message.from_user.id)
+
+
+@router.message(F.text == "Свободная практика")
+async def handle_practice(message: Message, state: FSMContext):
+    await db.log_click(message.from_user.id, "Свободная практика") 
+    await state.clear()
+    info = await txt("practice_intro")
+    fmt  = await txt("practice_date_format", "ДД.ММ.ГГГГ ЧЧ:ММ")
+
+    slots_text = await Database.get_free_slots()
+    if slots_text:
+        await message.answer(slots_text)
+
+    await message.answer(
+        f"{info}\n\nУкажите желаемую дату и время:\n<code>{fmt}</code>",
+        reply_markup=cancel_kb(),
+    )
+    await state.set_state(VisitState.waiting_date)
+
+@router.message(VisitState.waiting_date)
+async def process_visit_date(message: Message, state: FSMContext):
+    if message.text in ["Отмена", "Назад"]:
+        await state.clear()
+        await show_main_menu(message.from_user.id)
+        return
+
+    user_id   = message.from_user.id
+    date_text = (message.text or "").strip()
+
+    if not re.match(r"^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}$", date_text):
+        await message.answer("Неверный формат. Пример: <code>25.10.2025 14:00</code>")
+        return
+    try:
+        visit_str = datetime.strptime(date_text, "%d.%m.%Y %H:%M").strftime("%d.%m.%Y %H:%M")
+    except ValueError:
+        await message.answer("Некорректная дата. Попробуйте ещё раз.")
+        return
+
+    user = await db.get_user(user_id)
+    if not user:
+        await message.answer("Вы не зарегистрированы. Нажмите /start.")
+        await state.clear()
+        return
+
+    request_id = await db.create_request(user_id, visit_str)
+    username   = user["username"] or ""
+    nick       = f"@{username}" if username else f"ID: {user_id}"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Подтвердить", callback_data=f"approve_{request_id}"),
+        InlineKeyboardButton(text="Отклонить",   callback_data=f"reject_{request_id}"),
+    ]])
+    await bot.send_message(
+        GROUP_CHAT_ID,
+        f"Новый запрос #{request_id}\nФИО: {user['fio']}\nКонтакт: {nick}\nДата: {visit_str}\n\nПодтвердить?",
+        reply_markup=kb,
+    )
+    await message.answer("Заявка отправлена. Ожидайте подтверждения (~10 минут).", reply_markup=main_menu_kb())
+    await state.clear()
+
+@router.callback_query(F.data.startswith("approve_") | F.data.startswith("reject_"))
+async def handle_admin_decision(call: CallbackQuery):
+    action, request_id = call.data.split("_", 1)
+    request_id = int(request_id)
+    row = await db.get_request(request_id)
+    if not row:
+        await call.answer("Заявка не найдена.")
+        return
+    if row["status"] != "pending":
+        await call.answer("Уже обработана.")
+        return
+
+    user_id    = row["user_id"]
+    date_str   = row["date"]
+    admin_name = call.from_user.first_name
+
+    if action == "approve":
+        await db.update_request_status(request_id, "approved")
+        await db.log_event(user_id, "BOOKING_APPROVED", f"request_id={request_id} date={date_str}")
+        details = await txt("payment_details")
+        await bot.send_message(user_id, f"Запись на <b>{date_str}</b> подтверждена!\n\n{details}\n\nОтправьте фото чека сюда.")
+        await db.set_flag(user_id, "pending_payment", "practice")
+        await bot.send_message(GROUP_CHAT_ID, f"Заявка #{request_id} подтверждена — {admin_name}.")
+    else:
+        await db.update_request_status(request_id, "rejected")
+        await db.log_event(user_id, "BOOKING_REJECTED", f"request_id={request_id} date={date_str}")
+        await bot.send_message(user_id, "К сожалению, это время занято. Выберите другое.")
+        await bot.send_message(GROUP_CHAT_ID, f"Заявка #{request_id} отклонена — {admin_name}.")
+    await call.answer()
+
+@router.message(F.text == "Мероприятия")
+async def handle_events(message: Message, state: FSMContext):
+    await db.log_click(message.from_user.id, "Мероприятия")
+    await state.clear()
+    chat_id = message.chat.id         
+    events  = await db.get_active_events()
+
+    if not events:
+        await message.answer("Ближайших мероприятий пока нет.", reply_markup=main_menu_kb())
+        return
+
+    for ev in events:
+        text = (
+            f"<b>{ev['title']}</b>\n"
+            f"📅 {ev['date_str']}\n"
+            f"💰 {ev['price']:.0f} руб."
+        )
+        if ev["description"]:
+            text += f"\n\n{ev['description']}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Оплатить", callback_data=f"pay_event:{ev['id']}")
+        ]])
+        if ev["poster_file_id"]:
+            await bot.send_photo(chat_id, ev["poster_file_id"], caption=text, reply_markup=kb)
+        else:
+            await bot.send_message(chat_id, text, reply_markup=kb)
+
+@router.callback_query(F.data.startswith("pay_event:"))
+async def handle_pay_event(call: CallbackQuery, state: FSMContext):
+    event_id = int(call.data.split(":")[1])
+    event    = await db.get_event(event_id)
+    if not event:
+        await call.answer("Мероприятие не найдено.")
+        return
+    details = await txt("payment_details")
+    await call.message.answer(
+        f"<b>{event['title']}</b>\nДата: {event['date_str']}\nСтоимость: {event['price']:.0f} руб.\n\n"
+        f"{details}\n\nОтправьте фото чека сюда.",
+        reply_markup=cancel_kb(),
+    )
+    await state.update_data(event_id=event_id, event_title=event["title"])
+    await state.set_state(EventState.waiting_payment)
+    await call.answer()
+
+
+@router.message(EventState.waiting_payment, F.photo)
+async def handle_event_payment_photo(message: Message, state: FSMContext):
+    user_id     = message.from_user.id
+    data        = await state.get_data()
+    event_id    = data.get("event_id")
+    event_title = data.get("event_title", "мероприятие")
+    file_id     = message.photo[-1].file_id
+    caption     = message.caption or ""
+    user        = await db.get_user(user_id)
+    fio         = user["fio"] if user else "Неизвестный"
+    username    = user["username"] if user else ""
+    nick        = f"@{username}" if username else f"ID: {user_id}"
+    await db.save_payment(user_id, file_id, f"[{event_title}] {caption}", category=f"event_{event_id}")
+    await db.signup_event(event_id, user_id, fio, username)
+    await bot.send_photo(
+        GROUP_CHAT_ID, file_id,
+        caption=f"Чек от <b>{fio}</b> ({nick})\nМероприятие: {event_title}\n{caption}",
+    )
+    await message.answer("Чек принят! До встречи на мероприятии.", reply_markup=main_menu_kb())
+    await state.clear()
+
+@router.message(F.text == "Оплата товаров")
+async def handle_goods(message: Message, state: FSMContext):
+    await state.clear()
+    products = await db.get_active_products()
+    if not products:
+        await message.answer("Товары пока не добавлены.", reply_markup=main_menu_kb())
+        return
+    msg = "<b>Доступные товары:</b>\n\n"
+    kb_rows = []
+    for p in products:
+        msg += f"• {p['name']} — {p['price']:.0f} руб.\n"
+        kb_rows.append([InlineKeyboardButton(
+            text=f"{p['name']} — {p['price']:.0f} руб.",
+            callback_data=f"buy_product:{p['id']}",
+        )])
+    await message.answer(msg, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+    await state.set_state(GoodsState.choosing_product)
+
+@router.callback_query(F.data.startswith("buy_product:"))
+async def handle_buy_product(call: CallbackQuery, state: FSMContext):
+    product_id = int(call.data.split(":")[1])
+    products   = await db.get_active_products()
+    product    = next((p for p in products if p["id"] == product_id), None)
+    if not product:
+        await call.answer("Товар не найден.")
+        return
+    details = await txt("goods_payment_details")   
+    await call.message.answer(
+        f"<b>{product['name']}</b> — {product['price']:.0f} руб.\n\n{details}\n\nОтправьте фото чека сюда.",
+        reply_markup=cancel_kb(),
+    )
+    await state.update_data(product_id=product_id, product_name=product["name"])
+    await state.set_state(GoodsState.waiting_payment)
+    await call.answer()
+
+@router.message(GoodsState.waiting_payment, F.photo)
+async def handle_goods_payment_photo(message: Message, state: FSMContext):
+    user_id = message.from_user.id
+    data    = await state.get_data()
+    product_name = data.get("product_name", "товар")
+    file_id = message.photo[-1].file_id
+    caption = message.caption or ""
+    user    = await db.get_user(user_id)
+    fio     = user["fio"] if user else "Неизвестный"
+    username = user["username"] if user else ""
+    nick     = f"@{username}" if username else f"ID: {user_id}"
+    await db.save_payment(user_id, file_id, f"[{product_name}] {caption}", category="goods")
+    await bot.send_photo(GROUP_CHAT_ID, file_id, caption=f"Чек от <b>{fio}</b> ({nick})\nТовар: {product_name}\n{caption}")
+    await message.answer("Чек принят! Спасибо.", reply_markup=main_menu_kb())
+    await state.clear()
+
+
+
+@router.message(F.text == "О нас")
+async def handle_about(message: Message, state: FSMContext):
+    await db.log_click(message.from_user.id, "О нас") 
+    await state.clear()
+    await send_section(message.from_user.id, "about", await txt("about", "Информация пока не добавлена."))
+
+
+@router.message(F.text == "Вопрос")
+async def handle_question(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Напишите ваш вопрос:", reply_markup=cancel_kb())
+    await state.set_state(QuestionState.waiting_question)
+
+@router.message(QuestionState.waiting_question)
+async def process_question(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Пожалуйста, отправьте текст вопроса.")
+        return
+    user     = await db.get_user(message.from_user.id)
+    fio      = user["fio"] if user else "Неизвестный"
+    username = user["username"] if user else ""
+    nick     = f"@{username}" if username else f"ID: {message.from_user.id}"
+    question = message.text.strip()
+    q_id     = await db.save_open_question(message.from_user.id, question)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Ответить", callback_data=f"answer_open:{q_id}:{message.from_user.id}")
+    ]])
+    await bot.send_message(GROUP_CHAT_ID, f"Вопрос от <b>{fio}</b> ({nick}):\n\n{question}", reply_markup=kb)
+    await message.answer("Вопрос отправлен администраторам. Ответят в ближайшее время.", reply_markup=main_menu_kb())
+    await state.clear()
+
+@router.callback_query(F.data.startswith("answer_open:"))
+async def start_open_answer(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа")
+        return
+    parts   = call.data.split(":")
+    q_id    = parts[1]
+    user_id = int(parts[2])
+    await state.update_data(answer_q_id=q_id, answer_user_id=user_id)
+    await state.set_state(AdminState.answering_question)
+    await call.message.answer("Введите ответ — придёт пользователю в личку:")
+    await call.answer()
+
+@router.message(AdminState.answering_question)
+async def send_open_answer(message: Message, state: FSMContext):
+    data    = await state.get_data()
+    user_id = data.get("answer_user_id")
+    answer  = (message.text or "").strip()
+    await bot.send_message(user_id, f"<b>Ответ администратора:</b>\n\n{answer}")
+    await message.answer("Ответ отправлен.", reply_markup=main_menu_kb())
+    await state.clear()
+
+@router.message(F.text == "Анонимный вопрос")
+async def handle_anon_btn(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Напишите ваш вопрос:", reply_markup=cancel_kb())
+    await state.set_state(AnonState.waiting_question)
+
+@router.message(AnonState.waiting_question)
+async def process_anon_question(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Пожалуйста, отправьте текст вопроса.")
+        return
+    question    = message.text.strip()
+    question_id = await db.save_anon_question(message.from_user.id, SPECIALIST_ID, question)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Ответить", callback_data=f"answer_anon:{question_id}")
+    ]])
+    await bot.send_message(SPECIALIST_ID, f"Анонимный вопрос #{question_id}:\n\n{question}", reply_markup=kb)
+    await message.answer("Вопрос отправлен специалисту.", reply_markup=main_menu_kb())
+    await state.clear()
+
+@router.callback_query(F.data.startswith("answer_anon:"))
+async def start_anon_answer(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != SPECIALIST_ID:
+        await call.answer("Нет доступа")
+        return
+    question_id = int(call.data.split(":")[1])
+    await state.update_data(question_id=question_id)
+    await state.set_state(AnonAnswerState.waiting_answer)
+    await call.message.answer(f"Введите ответ на вопрос #{question_id}:")
+    await call.answer()
+
+@router.message(AnonAnswerState.waiting_answer)
+async def send_anon_answer(message: Message, state: FSMContext):
+    data        = await state.get_data()
+    question_id = data.get("question_id")
+    answer      = (message.text or "").strip()
+    row         = await db.get_anon_question(question_id)
+    if not row:
+        await message.answer("Вопрос не найден.")
+        await state.clear()
+        return
+    await db.answer_anon_question(question_id, answer)
+    await bot.send_message(row["user_id"], f"<b>Ответ специалиста:</b>\n\n{answer}")
+    await message.answer("Ответ отправлен.", reply_markup=main_menu_kb())
+    await state.clear()
+
+
+@router.message(AdminState.adding_event, F.photo)
+async def adding_event_poster_photo(message: Message, state: FSMContext):
+    data = await state.get_data()
+    if data.get("add_event_step") != "poster":
+        return
+    file_id  = message.photo[-1].file_id
+    event_id = await db.add_event(
+        data["ev_type"], data["ev_title"], data["ev_date"],
+        data["ev_price"], data.get("ev_desc", "")
+    )
+    await db.set_event_poster(event_id, file_id)
+    await state.clear()
+    await message.answer(f"Мероприятие с афишей добавлено (ID {event_id}).", reply_markup=main_menu_kb())
+
+@router.message(AdminState.uploading_media, F.photo | F.video)
+async def handle_media_upload(message: Message, state: FSMContext):
+    data = await state.get_data()
+    section = data.get("media_section", "")
+    is_video = bool(message.video)
+    file_id = message.video.file_id if is_video else message.photo[-1].file_id
+    file_type = "video" if is_video else "photo"
+    await db.add_section_media(section, file_id, file_type)
+    count = len(await db.get_section_media(section))
+    await message.answer(
+        f"Файл добавлен ({count} шт.). Ещё или «Готово».",
+        reply_markup=media_upload_kb()
+    )
+    
+@router.message(F.photo | F.video)
+async def handle_media(message: Message, state: FSMContext):
+    user_id   = message.from_user.id
+    caption   = message.caption or ""
+    is_video  = bool(message.video)
+    file_id   = message.video.file_id if is_video else message.photo[-1].file_id
+    file_type = "video" if is_video else "photo"
+
+    if user_id in ADMIN_IDS:
+        cap_low = caption.lower()
+        if "#расписание" in cap_low:
+            await db.update_schedule(file_id, caption)
+            await message.answer("Расписание обновлено.")
+            return
+        if "#рассылка" in cap_low:
+            await message.answer("Начинаю рассылку...")
+            asyncio.create_task(broadcast(file_id, caption))
+            return
+
+    cur_state = await state.get_state()
+
+    if cur_state in (str(EventState.waiting_payment), str(GoodsState.waiting_payment)):
+        return
+
+    pending = await db.get_flag(user_id, "pending_payment")
+    if pending == "practice":
+        if not await db.has_approved_request(user_id):
+            await message.answer("У вас нет одобренной заявки.")
+            return
+        user     = await db.get_user(user_id)
+        fio      = user["fio"] if user else "Неизвестный"
+        username = user["username"] if user else ""
+        nick     = f"@{username}" if username else f"ID: {user_id}"
+        await db.save_payment(user_id, file_id, caption, category="practice")
+        await bot.send_photo(
+            GROUP_CHAT_ID, file_id,
+            caption=f"Чек (практика) от <b>{fio}</b> ({nick})\n{caption}",
+        )
+        await db.set_flag(user_id, "pending_payment", None)
+        await db.log_event(user_id, "PAYMENT_RECEIVED", f"category=practice")
+        await message.answer("Чек получен. До встречи!", reply_markup=main_menu_kb())
+        return
+
+    await message.answer("Не могу определить тип файла. Выберите раздел из меню.", reply_markup=main_menu_kb())
+
+
+@router.message(AdminState.uploading_media, F.text == "Готово")
+async def media_upload_done(message: Message, state: FSMContext):
+    data    = await state.get_data()
+    section = data.get("media_section", "")
+    rows    = await db.get_section_media(section)
+    await state.clear()
+    await message.answer(f"Сохранено {len(rows)} файлов для «{section}».", reply_markup=main_menu_kb())
+
+@router.message(AdminState.uploading_media, F.text == "Очистить всё")
+async def media_upload_clear(message: Message, state: FSMContext):
+    data    = await state.get_data()
+    section = data.get("media_section", "")
+    await db.clear_section_media(section)
+    await message.answer(f"Файлы «{section}» удалены. Отправляй новые.", reply_markup=media_upload_kb())
+
+@router.callback_query(F.data.startswith("broadcast:"))
+async def handle_broadcast_choice(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.")
+        return
+    parts = call.data.split(":")
+    if parts[1] == "custom":
+        await call.message.answer(
+            "Отправьте фото с текстом в подписи.\nДобавьте <b>#рассылка</b> в подпись — разошлём всем пользователям."
+        )
+    elif parts[1] == "event" and len(parts) > 2:
+        event_id = int(parts[2])
+        event    = await db.get_event(event_id)
+        if event and event["poster_file_id"]:
+            caption = f"<b>{event['title']}</b>\n{event['date_str']}\nСтоимость: {event['price']:.0f} руб."
+            if event["description"]:
+                caption += f"\n\n{event['description']}"
+            asyncio.create_task(broadcast(event["poster_file_id"], caption))
+            await call.message.answer("Рассылка анонса запущена.")
+        else:
+            await call.message.answer("У мероприятия нет афиши. Добавьте фото при создании мероприятия.")
+    await call.answer()
+
+@router.message(Command("admin"))
+async def admin_menu(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await message.answer("Нет доступа.")
+        return
+    await state.clear()
+    await message.answer("Админ-меню:", reply_markup=admin_inline_kb())
+
+@router.callback_query(F.data.startswith("admin:"))
+async def handle_admin_callbacks(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.")
+        return
+    action = call.data.split(":")[1]
+
+    if action == "users":
+        users = await db.get_all_users()
+        if not users:
+            await call.message.answer("Нет пользователей.")
+        else:
+            msg = "<b>Пользователи:</b>\n"
+            for u in users:
+                line = f"- {u['fio'] or '—'} (ID: {u['user_id']})"
+                if u["username"]:
+                    line += f" @{u['username']}"
+                msg += line + "\n"
+            await call.message.answer(msg)
+
+    elif action == "requests":
+        rows = await db.get_all_requests()
+        if not rows:
+            await call.message.answer("Нет заявок.")
+        else:
+            icons = {"pending": "[ожидает]", "approved": "[одобрена]", "rejected": "[отклонена]"}
+            msg   = "<b>Заявки:</b>\n"
+            for r in rows:
+                msg += f"{icons.get(r['status'], '')} #{r['id']} — {r['fio']}, {r['date']}\n"
+            await call.message.answer(msg)
+
+    elif action == "payments":
+        rows = await db.get_payments_by_category("practice")
+        if not rows:
+            await call.message.answer("Чеков за практику нет.")
+        else:
+            msg = "<b>Чеки (практика):</b>\n"
+            for r in rows:
+                nick = f"@{r['username']}" if r["username"] else ""
+                msg += f"- {r['fio']} {nick} — {r['timestamp']}\n"
+            await call.message.answer(msg)
+
+    elif action == "questions":
+        async with db._db.execute(
+            "SELECT oq.id, u.fio, u.username, oq.question, oq.status "
+            "FROM open_questions oq "
+            "JOIN users u ON oq.user_id = u.user_id "
+            "ORDER BY oq.id DESC LIMIT 20"
+        ) as c:
+            rows = await c.fetchall()
+        if not rows:
+            await call.message.answer("Вопросов нет.")
+        else:
+            msg = "<b>Вопросы от пользователей:</b>\n\n"
+            for r in rows:
+                nick = f"@{r['username']}" if r["username"] else ""
+                status = "✅" if r["status"] == "answered" else "⏳"
+                msg += f"{status} <b>{r['fio']}</b> {nick}\n{r['question']}\n\n"
+            await call.message.answer(msg)
+
+    elif action == "texts":
+        await call.message.answer("Выберите текст:", reply_markup=text_edit_kb())
+
+    elif action == "broadcast":
+        events  = await db.get_active_events()
+        kb_rows = [[InlineKeyboardButton(text="Текст + фото", callback_data="broadcast:custom")]]
+        for ev in events:
+            kb_rows.append([InlineKeyboardButton(
+                text=f"Анонс: {ev['title']} {ev['date_str']}",
+                callback_data=f"broadcast:event:{ev['id']}"
+            )])
+        await call.message.answer("Что разослать?", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+
+    elif action == "schedule":
+        await call.message.answer("Отправьте фото расписания с подписью <b>#расписание</b>")
+
+    elif action in ("media_rental", "media_denis", "media_about"):
+        section = {"media_rental": "rental", "media_denis": "denis", "media_about": "about"}[action]
+        label   = {"rental": "Аренда", "denis": "Денис", "about": "О нас"}[section]
+        rows    = await db.get_section_media(section)
+        await state.update_data(media_section=section)
+        await state.set_state(AdminState.uploading_media)
+        await call.message.answer(
+            f"<b>Медиа для «{label}»</b>\nСейчас: {len(rows)} файлов\n\n"
+            f"Отправляй фото или видео. «Очистить всё» — удалить старые. «Готово» — завершить.",
+            reply_markup=media_upload_kb(),
+        )
+
+    elif action == "add_event":
+        await state.set_state(AdminState.adding_event)
+        await state.update_data(add_event_step="type")
+        await call.message.answer(
+            "Добавление мероприятия.\n\nНазвание (например: Джем, Опентолк, Мастер-класс):",
+            reply_markup=cancel_kb(),
+        )
+
+    elif action == "del_event":
+        events = await db.get_active_events()
+        if not events:
+            await call.message.answer("Нет активных мероприятий.")
+        else:
+            kb_rows = [[InlineKeyboardButton(
+                text=f"{ev['title']} {ev['date_str']}",
+                callback_data=f"deact_event:{ev['id']}"
+            )] for ev in events]
+            await call.message.answer("Выберите мероприятие для удаления:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+
+    elif action == "add_product":
+        await state.set_state(AdminState.adding_product)
+        await state.update_data(add_product_step="name")
+        await call.message.answer("Название товара:", reply_markup=cancel_kb())
+
+    elif action == "del_product":
+        products = await db.get_active_products()
+        if not products:
+            await call.message.answer("Нет активных товаров.")
+        else:
+            kb_rows = [[InlineKeyboardButton(
+                text=f"{p['name']} — {p['price']:.0f} руб.",
+                callback_data=f"deact_product:{p['id']}"
+            )] for p in products]
+            await call.message.answer("Выберите товар для удаления:", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+
+    elif action == "event_stats":
+        events = await db.get_active_events()
+        if not events:
+            await call.message.answer("Нет мероприятий.")
+        else:
+            msg = "<b>Статистика мероприятий:</b>\n\n"
+            for ev in events:
+                signups  = await db.get_event_signups(ev["id"])
+                payments = await db.get_payments_by_category(f"event_{ev['id']}")
+                revenue  = len(payments) * ev["price"]
+                msg += f"<b>{ev['title']}</b> ({ev['date_str']})\n"
+                msg += f"Записалось: {len(signups)}, выручка: {revenue:.0f} руб.\n"
+                for s in signups:
+                    nick = f"@{s['username']}" if s["username"] else ""
+                    msg += f"  — {s['fio']} {nick}\n"
+                msg += "\n"
+            await call.message.answer(msg)
+
+    elif action == "goods_stats":
+        count = await db.get_goods_revenue()
+        rows  = await db.get_payments_by_category("goods")
+        msg   = f"<b>Продажи товаров:</b>\n\nВсего чеков: {count}\n\n"
+        for r in rows:
+            nick = f"@{r['username']}" if r["username"] else ""
+            msg += f"- {r['fio']} {nick} — {r['caption']} — {r['timestamp']}\n"
+        await call.message.answer(msg)
+
+    elif action == "noshow_list":
+        rows = await db.get_all_requests()
+        approved_today = [r for r in rows if r["status"] == "approved"]
+        if not approved_today:
+            await call.message.answer("Нет одобренных заявок.")
+        else:
+            kb_rows = [[InlineKeyboardButton(
+                text=f"{r['fio']} — {r['date']}",
+                callback_data=f"mark_noshow:{r['id']}:{r['user_id']}"
+            )] for r in approved_today[:10]]
+            await call.message.answer(
+                "Выберите кто не пришёл:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows)
+            )
+
+    elif action == "done_list":
+        rows = await db.get_all_requests()
+        approved = [r for r in rows if r["status"] == "approved"]
+        if not approved:
+            await call.message.answer("Нет одобренных заявок.")
+        else:
+            kb_rows = [[InlineKeyboardButton(
+                text=f"{r['fio']} — {r['date']}",
+                callback_data=f"mark_done:{r['id']}:{r['user_id']}"
+            )] for r in approved[:10]]
+            await call.message.answer(
+                "Выберите проведённое занятие:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows)
+            )
+
+
+@router.callback_query(F.data.startswith("deact_event:"))
+async def deact_event(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.")
+        return
+    event_id = int(call.data.split(":")[1])
+    await db.deactivate_event(event_id)
+    await call.message.answer("Мероприятие удалено.")
+    await call.answer()
+
+@router.callback_query(F.data.startswith("deact_product:"))
+async def deact_product(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.")
+        return
+    product_id = int(call.data.split(":")[1])
+    await db.deactivate_product(product_id)
+    await call.message.answer("Товар удалён.")
+    await call.answer()
+
+@router.callback_query(F.data.startswith("mark_noshow:"))
+async def mark_noshow(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.")
+        return
+    _, request_id, user_id = call.data.split(":")
+    await db.update_request_status(int(request_id), "noshow")
+    await db.log_event(int(user_id), "NO_SHOW", f"request_id={request_id}")
+    await call.message.answer(f"No-show записан (заявка #{request_id})")
+    await call.answer()
+
+@router.callback_query(F.data.startswith("mark_done:"))
+async def mark_done(call: CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.")
+        return
+    _, request_id, user_id = call.data.split(":")
+    await db.update_request_status(int(request_id), "completed")
+    await db.log_event(int(user_id), "SERVICE_COMPLETED", f"request_id={request_id}")
+    await call.message.answer(f"Занятие отмечено проведённым (заявка #{request_id})")
+    await call.answer()
+
+@router.message(AdminState.adding_event)
+async def adding_event_flow(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    if message.text in ["Отмена", "Назад"]:
+        await state.clear()
+        await show_main_menu(message.from_user.id)
+        return
+
+    data = await state.get_data()
+    step = data.get("add_event_step")
+
+    if step == "type":
+        await state.update_data(ev_type=message.text, ev_title=message.text, add_event_step="date")
+        await message.answer("Дата и время (например: 15.06.2025 20:00):")
+
+    elif step == "date":
+        await state.update_data(ev_date=message.text, add_event_step="price")
+        await message.answer("Стоимость (руб., число):")
+
+    elif step == "price":
+        try:
+            price = float(message.text.replace(",", "."))
+        except ValueError:
+            await message.answer("Введите число.")
+            return
+        await state.update_data(ev_price=price, add_event_step="desc")
+        await message.answer("Описание (или «-» чтобы пропустить):")
+
+    elif step == "desc":
+        desc = "" if message.text == "-" else message.text
+        await state.update_data(ev_desc=desc, add_event_step="poster")
+        await message.answer("Отправьте фото афиши. Или напишите «-» чтобы пропустить:")
+
+    elif step == "poster":
+        if message.text == "-":
+            data = await state.get_data()
+            event_id = await db.add_event(
+                data["ev_type"], data["ev_title"], data["ev_date"],
+                data["ev_price"], data.get("ev_desc", "")
+            )
+            await state.clear()
+            await message.answer(f"Мероприятие добавлено (ID {event_id}) без афиши.", reply_markup=main_menu_kb())
+
+@router.message(AdminState.adding_product)
+async def adding_product_flow(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    if message.text in ["Отмена", "Назад"]:
+        await state.clear()
+        await show_main_menu(message.from_user.id)
+        return
+
+    data = await state.get_data()
+    step = data.get("add_product_step")
+
+    if step == "name":
+        await state.update_data(pr_name=message.text, add_product_step="price")
+        await message.answer("Стоимость (руб.):")
+    elif step == "price":
+        try:
+            price = float(message.text.replace(",", "."))
+        except ValueError:
+            await message.answer("Введите число.")
+            return
+        data = await state.get_data()
+        pid  = await db.add_product(data["pr_name"], price)
+        await state.clear()
+        await message.answer(f"Товар добавлен (ID {pid}): {data['pr_name']}, {price:.0f} руб.", reply_markup=main_menu_kb())
+
+
+@router.callback_query(F.data.startswith("edit:"))
+async def handle_edit_text(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer("Нет доступа.")
+        return
+    key     = call.data.split(":")[1]
+    current = await txt(key, "(пусто)")
+    labels  = {
+        "rental":                 "Аренда",
+        "denis_intro":            "Денис: вступление",
+        "denis_beginners":        "Денис: начинающие",
+        "denis_advanced":         "Денис: продолжающие",
+        "denis_individual":       "Денис: индивидуальные",
+        "practice_intro":         "Свободная практика",
+        "payment_details":        "Реквизиты (практика)",
+        "goods_payment_details":  "Реквизиты (товары)",
+        "about":                  "О нас",
+        "question_info":          "Вопрос (контакт)",
+    }
+    await call.message.answer(
+        f"<b>{labels.get(key, key)}</b>\n\nТекущий текст:\n{current}\n\n"
+        f"Отправьте новый текст (HTML: &lt;b&gt; &lt;i&gt; &lt;a&gt;):"
+    )
+    await state.update_data(editing_key=key)
+    await state.set_state(AdminState.editing_text)
+    await call.answer()
+
+@router.message(AdminState.editing_text)
+async def save_edited_text(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        await state.clear()
+        return
+    data     = await state.get_data()
+    key      = data.get("editing_key")
+    new_text = (message.text or "").strip()
+    if not key or not new_text:
+        await message.answer("Пустой текст. Попробуйте ещё раз.")
+        return
+    await db.set_setting(key, new_text)
+    await message.answer("Текст обновлён.", reply_markup=main_menu_kb())
+    await state.clear()
+
+async def main():
+    await db.init()
+    log.info("Бот запущен")
+    await notify_admins("Бот запущен.")
+    asyncio.create_task(reminder_task())
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        await db.close()
+        await bot.session.close()
+        log.info("Бот остановлен.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
