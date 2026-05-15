@@ -3900,10 +3900,10 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
             daily = db.get_daily_report(business_id, today)
 
             msg = (
-                f"🌙 *Итог дня — {today}*\n\n"
-                f"✅ Одобрено записей: {daily['bookings']}\n"
-                f"❌ Отклонено: {daily['cancels']}\n"
-                f"💰 Расчётная выручка: {today_revenue:,} руб\n\n"
+                f"*Итог дня — {today}*\n\n"
+                f"Одобрено записей: {daily['bookings']}\n"
+                f"Отклонено: {daily['cancels']}\n"
+                f"Расчётная выручка: {today_revenue:,} руб\n\n"
                 f"_Отчёт сформирован автоматически_"
             )
             await context.bot.send_message(owner_id, msg, parse_mode="Markdown")
@@ -3921,7 +3921,7 @@ business_app.add_handler(CommandHandler("menu", menu_command))
 business_app.add_handler(CommandHandler("report", report_command))
 business_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, business_message_handler))
 
-print("✅ Боты сконфигурированы")
+print("Боты сконфигурированы")
 
 
 async def run_bots():
@@ -3942,6 +3942,6 @@ try:
 except KeyboardInterrupt:
     print("\n👋 Останавливаем бота...")
     loop.run_until_complete(business_app.stop())
-    print("✅ Бот остановлен")
+    print("Бот остановлен")
 except Exception as e:
-    print(f"❌ Ошибка: {e}")
+    print(f"Ошибка: {e}")
